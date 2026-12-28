@@ -58,6 +58,7 @@ function doorShow(way) {
 async function door() {
   $("app").hidden = true;
   me = await api("/api/me").catch(e => (doorErr(e), null));
+  if (me && !me.in && me.open) { try { await api("/api/open", {}); me.in = true } catch (e) { doorErr(e) } }
   if (me && me.in) { $("door").hidden = true; $("app").hidden = false; connect(); return }
   $("door").hidden = false; if (!me) return;
   doorShow(me.fresh ? "new" : me.account || me.enrolled ? "in" : "code");
@@ -99,11 +100,11 @@ $("login").addEventListener("click", async () => {
 });
 
 /* ---- connection ---- */
-let sock, seq = 0, tries = 0, viewNo = 0;
+let since = 0, sock, seq = 0, tries = 0, viewNo = 0;
 const waiting = new Map();
 function connect() {
   sock = new WebSocket(`wss://${location.host}/ws`);
-  sock.onopen = () => { tries = 0; $("off").hidden = true; watch(); quiet(ask("prefs", {}).then(followPrefs)) };
+  sock.onopen = () => { tries = 0; since = Date.now(); setTimeout(() => list(), 15500); $("off").hidden = true; watch(); quiet(ask("prefs", {}).then(followPrefs)); quiet(ask("account", {}).then(noPassword)) };
   sock.onmessage = e => {
     const d = JSON.parse(e.data);
     if (d.t === "res") { const w = waiting.get(d.n); waiting.delete(d.n); if (w) d.ok ? w[0](d.r) : w[1](new Error(d.err)) }
@@ -193,12 +194,13 @@ function pick() {
 }
 function open(key) {
   if (key !== cur.key) { drafts.set(cur.host + "/" + cur.key, $("tx").value) }
+  if (key !== cur.key || !since0) since0 = seenAt[cur.host + "/" + key] || 0;
   cur.key = key; openOf[cur.host] = key; store.set("open", openOf); store.set("host", cur.host);
   $("tx").value = drafts.get(cur.host + "/" + key) || "";
   B.classList.remove("g"); clearInterval(tick); setNo++; count = 80; clear(); draw(); showTray(); watch();
 }
 const drafts = new Map();
-function clear() { shown = []; $("msgs").replaceChildren(); $("ask").replaceChildren(); $("review").replaceChildren(); revSig = ""; $("split").replaceChildren(); splitSig = ""; askFp = null; $("older").hidden = true; rows = []; $("pre").replaceChildren(); $("empty").hidden = true; info = {} }
+function clear() { shown = []; $("queue").replaceChildren(); $("now").hidden = $("toNew").hidden = $("toEnd").hidden = true; $("msgs").replaceChildren(); $("ask").replaceChildren(); $("review").replaceChildren(); revSig = ""; $("split").replaceChildren(); splitSig = ""; askFp = null; $("older").hidden = true; rows = []; $("pre").replaceChildren(); $("empty").hidden = true; info = {} }
 function watch() {
   viewNo++;
   const on = cur.key && !B.classList.contains("g") && !document.hidden;
@@ -229,7 +231,7 @@ function draw() {
       const r = (h?.sessions || []).filter(s => kind(s) === k);
       if (r.length) out.push(el("h2", {text: t}), ...r.map(s => cell(h, s, k)));
     }
-    if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T("אין כרגע חיבור למחשב הזה")}));
+    if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T(Date.now() - since < 15000 ? "מתחברים למחשב..." : "אין כרגע חיבור למחשב הזה")}));
     $("list").replaceChildren(...out);
     if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.key === focus)?.focus();
   }
@@ -306,6 +308,7 @@ function node(i) {
 function onChat(d) {
   const c = $("chat"), low = c.scrollHeight - c.scrollTop - c.clientHeight < 90, first = !shown.length, was = c.scrollHeight, M = $("msgs");
   M.querySelectorAll(".sending").forEach(e => e.remove());
+  M.querySelectorAll(".new").forEach(e => e.remove());
   const sig = d.items.map(i => JSON.stringify(i)), ids = d.items.map(i => i.id);
   const cut = shown.length ? shown.findIndex(x => x.id === ids[0]) : -1;
   if (cut > 0) { for (let i = 0; i < cut; i++) M.firstChild.remove(); shown.splice(0, cut) }
@@ -318,11 +321,21 @@ function onChat(d) {
   });
   while (M.children.length > d.items.length) M.lastChild.remove();
   shown.length = d.items.length;
+  $("queue").replaceChildren(...(d.queue || []).map(t => el("div", {class: "wait"}, flow(el("div", {class: "me", text: t})), el("small", {text: T("בתור. Claude יקרא את ההודעה כשיסיים את השלב הנוכחי.")}))));
+  $("now").hidden = !(d.queue || []).length;
+  const at = d.items.findIndex(i => i.k !== "me" && Date.parse(i.t) > since0); if (since0 && at > 0) M.children[at].before(el("div", {class: "new", text: T("חדש")}));
+  if (first) $("toNew").hidden = !(since0 && at > 0);
   info = d; $("older").hidden = !d.more || count >= 600;
   drawAsk(d.ask); chips();
   if (first && older) { c.scrollTop = c.scrollHeight - older; older = 0 } else if (low || first) c.scrollTop = c.scrollHeight;
 }
-let older = 0;
+let older = 0, since0 = 0;
+const ends = () => { const c = $("chat"); $("toEnd").hidden = c.scrollHeight - c.scrollTop - c.clientHeight < 160; const n = c.querySelector(".new"); if (n && n.getBoundingClientRect().top > c.getBoundingClientRect().top - 20) $("toNew").hidden = true };
+$("chat").addEventListener("scroll", ends, {passive: true});
+$("toEnd").addEventListener("click", () => $("chat").scrollTo({top: $("chat").scrollHeight, behavior: "smooth"}));
+$("toNew").addEventListener("click", () => { $("toNew").hidden = true; $("chat").querySelector(".new")?.scrollIntoView({block: "start", behavior: "smooth"}) });
+$("now").addEventListener("click", () => sendNow());
+async function sendNow() { if ($("tx").value.trim() || files().all.length) return send("now"); $("now").disabled = true; try { await act("now", {key: cur.key}) } catch {} finally { $("now").disabled = false } }
 $("older").addEventListener("click", () => { older = $("chat").scrollHeight - $("chat").scrollTop; count = Math.min(600, count * 3); shown = []; watch() });
 const HEB = [[/^Yes$/, T("אישור")], [/^No$/, T("דחייה")], [/^Yes, and (don't ask again|always allow)/, T("אישור תמיד לפעולה הזו")], [/^Yes, and switch to auto mode/, T("אישור, ומעבר למצב אוטומטי")],
   [/^Submit answers$/, T("שליחת התשובות")], [/^Cancel$/, T("ביטול")], [/^Type something else$/, T("תשובה אחרת, בטרמינל")]];
@@ -450,16 +463,16 @@ for (const [id, m, key] of [["model", "model", "label"], ["mode", "mode", "mode"
   const v = e.target.value; busyChip = id; e.target.disabled = true;
   try { await act(m, {key: cur.key, [key]: v}); info[id] = v } catch {} finally { busyChip = null; e.target.dataset.sig = ""; e.target.blur(); chips(); watch() }
 });
-async function send() {
+async function send(how = "send") {
   const words = $("tx").value.trim(), box = files(); if (!words && !box.all.length || $("send").disabled) return; if (!box.ready()) return toast("הקבצים עוד עולים. רגע אחד.");
   const sent = box.take(), t = [words, ...sent.map(f => f.path)].filter(Boolean).join("\n"), at = {...cur}, e = el("div", {class: "me sending", text: t});
   $("tx").value = ""; $("send").disabled = true; $("msgs").append(e); $("chat").scrollTop = $("chat").scrollHeight;
-  try { await act("send", {key: at.key, text: t}, at.host) }
+  try { await act(how, {key: at.key, text: t}, at.host) }
   catch { e.remove(); if (cur.key === at.key && cur.host === at.host) $("tx").value = words + ($("tx").value ? "\n" + $("tx").value : ""); else drafts.set(at.host + "/" + at.key, words); box.put(sent) }
   finally { $("send").disabled = false }
 }
 $("f").addEventListener("submit", e => { e.preventDefault(); send() });
-$("tx").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } });
+$("tx").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); return sendNow() } if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } });
 $("stop").addEventListener("click", () => quiet(act("stop", {key: cur.key})));
 /* Files on their way: shown as chips with a small picture, sent with the message. "up" uploads one and returns {path}. */
 function tray(up) {
@@ -620,12 +633,18 @@ async function phone() {
   await box(T("חיבור טלפון"), T("סורקים את הקוד במצלמה של הטלפון, פותחים ב-Swaipi ולוחצים על חיבור. הטלפון צריך להיות מחובר ל-Tailscale."), null, [], [qrCode(r.qr),
     el("p", {}, T("או מקלידים באפליקציה: ")), el("div", {class: "cmd", dir: "ltr", text: r.address + "\n" + r.code}), el("p", {class: "n", text: T("הקוד טוב ל-10 דקות ולטלפון אחד.")})]);
 }
+/* A server without a password: a line with a button, until one is set */
+function noPassword(a) {
+  const n = $("noPass"); n.hidden = !!a.email || a.linked || store.get("passLater", false); if (n.hidden) return;
+  n.replaceChildren(el("span", {text: T(a.open ? "עוד אין סיסמה: כל מכשיר שלך ברשת הפרטית נכנס ישר." : "עוד לא הוגדרו אימייל וסיסמה.") + " "}), el("button", {class: "sm", text: T("הגדרת אימייל וסיסמה"), onclick: () => setPassword(a)}),
+    ...(a.open ? [] : [el("button", {class: "sm", text: T("לא עכשיו"), onclick: () => { store.set("passLater", true); n.hidden = true }})]));
+}
 async function setPassword(a) {
   const f = (t, ac) => el("input", {type: t, autocomplete: ac, dir: "ltr", required: true, minlength: ac === "new-password" ? 10 : null}), mail = f("email", "username"), old = f("password", "current-password"), one = f("password", "new-password"), two = f("password", "new-password");
   mail.value = a.email || "";
   if (!await box(T(a.password ? "שינוי אימייל או סיסמה" : "אימייל וסיסמה"), T("איתם נכנסים מכל מחשב או טלפון שלך. לפחות 10 תווים."), T("שמירה"), [{label: T("אימייל"), el: mail}, ...(a.password ? [{label: T("סיסמה נוכחית"), el: old}] : []), {label: T("סיסמה חדשה"), el: one}, {label: T("אותה סיסמה שוב"), el: two}])) return;
   if (one.value !== two.value) return toast("הסיסמאות לא זהות.");
-  try { await act("account_set", {email: mail.value, old: old.value, password: one.value}); toast("נשמר"); settings() } catch {}
+  try { await act("account_set", {email: mail.value, old: old.value, password: one.value}); $("noPass").hidden = true; toast("נשמר"); settings() } catch {}
 }
 async function setGoogle(a) {
   const id = el("input", {type: "text", dir: "ltr", autocomplete: "off", value: a.google || ""}), sec = el("input", {type: "password", dir: "ltr", autocomplete: "off"});

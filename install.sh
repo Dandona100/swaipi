@@ -33,5 +33,5 @@ if [ -z "${SWAIPI_NO_SERVICE:-}" ]; then
   systemctl --user daemon-reload && systemctl --user enable swaipi.service && systemctl --user restart swaipi.service
   loginctl enable-linger "$(id -un)" 2>/dev/null || echo "Note: to keep it running after you log out: sudo loginctl enable-linger $(id -un)"
 fi
-echo; echo "OK. Open https://$NAME:$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$CONF/config.json") on any computer of your Tailscale account and create your account."
-echo "Do it now: the first account that is created owns this server. Forgot the password? $APP/venv/bin/python $APP/server.py code"
+echo; echo "OK. Open https://$NAME:$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$CONF/config.json") on any device of your Tailscale account. You get in without a password; set one there."
+echo "Forgot the password? $APP/venv/bin/python $APP/server.py code"

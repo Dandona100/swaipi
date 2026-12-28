@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import sys
 import time
@@ -53,8 +54,8 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.12.0"
-ACTIONS = {"review_scopes", "send", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
+VERSION = "0.14.0"
+ACTIONS = {"review_scopes", "send", "now", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
 SLOW = {"model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
@@ -172,7 +173,9 @@ def login_of(req):
     now = time.time()
     if not s or s["node"] != req["node"][0] or now - s["start"] > LOGIN_S or now - s["seen"] > IDLE_S:
         return None
-    if s["cred"] != acct_cred() and not any(k["id"] == s["cred"] and k["node"] == s["node"] for k in KEYS):
+    if s["cred"] == "open" and not fresh():
+        return None
+    if s["cred"] not in ("open", acct_cred()) and not any(k["id"] == s["cred"] and k["node"] == s["node"] for k in KEYS):
         return None
     if now - s["seen"] > 300:
         s["seen"] = now
@@ -246,7 +249,7 @@ def challenge(req, kind):
 
 async def me(req):
     return web.json_response({"in": bool(login_of(req)), "computer": req["node"][1], "account": bool(ACCOUNT),
-                              "password": "hash" in ACCOUNT, "fresh": not ACCOUNT and not KEYS, "google": bool(GKEYS),
+                              "password": "hash" in ACCOUNT, "fresh": fresh(), "open": fresh(), "google": bool(GKEYS),
                               "enrolled": any(k["node"] == req["node"][0] and k.get("kind") != "device" for k in KEYS)})
 
 
@@ -371,6 +374,7 @@ async def device_finish(req):
 
 GKEYS = load("google.json", {})          # {id, secret}: the Google client that this server's owner made for it
 ACCOUNT = load("account.json", {})          # {email, salt, hash, google, v}; v changes with the password and ends older sign-ins
+OPEN = load("open.json", {})          # {"keys": [...]}: devices that came in before there was a password
 MISSES = []          # (time, node) of wrong passwords
 MISS_S, MISS_NODE, MISS_ALL = 900, 5, 20
 GOOGLE = {}          # state -> a Google sign-in that has started
@@ -412,17 +416,58 @@ def account_bad(email, pw):
     return None
 
 
-async def account_save(email, pw):
+async def account_save(email, pw, keep=None):
     """Returns an error text, or None when it was saved. Other password sign-ins end."""
     err = account_bad(email, pw)
     if err:
         return err
     email, pw = str(email).strip().lower()[:200], str(pw)
     salt = secrets.token_hex(16)
+    was = fresh()
     ACCOUNT.update(email=email, salt=salt, hash=await asyncio.to_thread(scrypt, pw, salt), v=secrets.token_hex(8))
     save("account.json", ACCOUNT)
+    await close_open(was, keep)
     drop_account_logins()
     return None
+
+
+def fresh():
+    """A new server is set up first and gets its password later. Until then every device that node_of() lets in, which is
+    the owner's own devices on the private network, enters without one. A server that already had a registered device
+    when this was added never opens by itself."""
+    return not ACCOUNT and (not KEYS or bool(OPEN))
+
+
+async def open_door(req):
+    d = await req.json()
+    try:
+        key = key_ok(d)
+    except (TypeError, ValueError):
+        return bad("הבקשה לא תקינה.")
+    if not fresh():
+        return bad("צריך להיכנס.", 403)
+    cred = add_device(req, key) if key else "open"
+    OPEN["keys"] = [*OPEN.get("keys", []), *([cred] if key else [])]
+    save("open.json", OPEN)
+    log("entered, no password yet", req["node"][1])
+    return set_login(req, cred)
+
+
+async def close_open(was, keep=None):
+    """The account was just made: whoever came in without a password has to sign in, except the one who made it."""
+    if not was:
+        return
+    gone = {k for k in OPEN.get("keys", []) if k != keep}
+    KEYS[:] = [k for k in KEYS if k["id"] not in gone]
+    for t in [t for t, v in LOGINS.items() if v["cred"] in gone or v["cred"] == "open" and t != keep]:
+        del LOGINS[t]
+    OPEN.clear()
+    save("open.json", OPEN)
+    save("passkeys.json", KEYS)
+    save("logins.json", LOGINS)
+    for c in list(CLIENTS):
+        if c.cred in gone or c.cred == "open" and sha(c.req.cookies.get(COOKIE, "")) != keep:
+            await c.ws.close()
 
 
 def drop_account_logins():
@@ -448,7 +493,7 @@ async def account_new(req):
     err = account_bad(d.get("email", ""), d.get("password", ""))          # before the code is used up
     if err:
         return bad(err)
-    if ACCOUNT or KEYS:
+    if not fresh():
         if not take_code(d.get("code", "")):
             log("wrong code", req["node"][1])
             await asyncio.sleep(1)
@@ -480,7 +525,7 @@ async def account_login(req):
 async def account_do(m, a, c):
     """From a person who is already signed in."""
     if m == "account":
-        return {"ok": True, "r": {"email": ACCOUNT.get("email"), "password": "hash" in ACCOUNT, "linked": "google" in ACCOUNT,
+        return {"ok": True, "r": {"email": ACCOUNT.get("email"), "password": "hash" in ACCOUNT, "linked": "google" in ACCOUNT, "open": fresh(),
                                   "google": GKEYS.get("id"), "address": HOST, "back": ORIGIN + "/api/google/back"}}
     if m == "phone_code":
         import segno
@@ -505,10 +550,12 @@ async def account_do(m, a, c):
         if not await right_password(c.req, a.get("old", "")):
             return {"ok": False, "err": "הסיסמה הנוכחית לא נכונה."}
     mine = login_of(c.req)
-    err = await account_save(a.get("email", ""), a.get("password", ""))
+    here = sha(c.req.cookies.get(COOKIE, ""))
+    err = await account_save(a.get("email", ""), a.get("password", ""), here if c.cred == "open" else c.cred)
     if err:
         return {"ok": False, "err": err}
-    if mine and mine["cred"].startswith("acct:"):          # this page stays signed in
+    if mine and (mine["cred"] == "open" or mine["cred"].startswith("acct:")):          # this page stays signed in
+        c.cred = acct_cred()
         LOGINS[sha(c.req.cookies[COOKIE])] = {**mine, "cred": acct_cred()}
         save("logins.json", LOGINS)
     log(c.req["node"][1], "account set")
@@ -574,13 +621,15 @@ async def google_back(req):
     mail = c["email"].lower()
     sure = mail.endswith("@gmail.com") or bool(c.get("hd"))          # only then does Google itself own the address
     if ACCOUNT.get("google") != c["sub"]:
-        if not (p["link"] or not ACCOUNT and not KEYS or sure and "google" not in ACCOUNT and ACCOUNT.get("email") == mail):
+        if not (p["link"] or fresh() or sure and "google" not in ACCOUNT and ACCOUNT.get("email") == mail):
             log("another google account", req["node"][1])
             return go(fail + "other")
+        was = fresh()
         ACCOUNT.setdefault("email", mail)
         ACCOUNT.setdefault("v", secrets.token_hex(8))
         ACCOUNT["google"] = c["sub"]
         save("account.json", ACCOUNT)
+        await close_open(was)
         log("google linked", req["node"][1])
     if p["link"]:
         return go("/")
@@ -1822,6 +1871,50 @@ async def renew(ctx):
             log("certificate renewal failed:", type(e).__name__)
 
 
+async def straight(sock, run, ctx):
+    """For a phone whose own DNS cannot find this server's name (an ad blocker, for example): it comes to the number.
+    GET answers with the name. CONNECT to that name goes on, on the same connection, as the usual TLS site, so the
+    certificate, the name and the peer's address are checked exactly as on the main port. It leads nowhere else."""
+    loop, busy = asyncio.get_running_loop(), set()
+
+    async def one(s, ip):
+        try:
+            if not await node_of(ip):
+                log("refused", ip)
+                return s.close()
+            d = b""
+            while b"\r\n\r\n" not in d:
+                b = await asyncio.wait_for(loop.sock_recv(s, 2048), 10)
+                d += b
+                if not b or len(d) > 8192:
+                    return s.close()
+            head = d.split(b"\r\n", 1)[0].split(b" ")
+            if head[:2] == [b"CONNECT", HOST.encode()] and d.endswith(b"\r\n\r\n"):
+                await asyncio.wait_for(loop.sock_sendall(s, b"HTTP/1.1 200 OK\r\n\r\n"), 10)
+                await loop.connect_accepted_socket(run.server, s, ssl=ctx, ssl_handshake_timeout=20)
+                return
+            if head[0] == b"GET":
+                await asyncio.wait_for(loop.sock_sendall(s, f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len(HOST)}\r\nConnection: close\r\n\r\n{HOST}".encode()), 10)
+            s.close()
+        except (OSError, asyncio.TimeoutError):          # ssl.SSLError is an OSError
+            s.close()
+
+    while True:
+        try:
+            s, peer = await loop.sock_accept(sock)
+        except OSError as e:
+            log("accept", type(e).__name__)
+            await asyncio.sleep(1)
+            continue
+        s.setblocking(False)
+        if len(busy) > 50:
+            s.close()
+            continue
+        t = asyncio.create_task(one(s, peer[0]))
+        busy.add(t)
+        t.add_done_callback(busy.discard)
+
+
 async def main():
     CONF["cert"] = os.path.expanduser(CONF["cert"])
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -1835,7 +1928,7 @@ async def main():
         *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
         web.get("/ws", ws), web.get("/chatfile/{fid}", chat_image), web.get("/api/me", me), web.post("/api/logout", logout),
         web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
-        web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
+        web.post("/api/open", open_door), web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
         web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),
         web.post("/api/login/start", login_start), web.post("/api/device/enrol", device_enrol),
         web.post("/api/device/start", device_start), web.post("/api/quick", quick), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)])
@@ -1845,8 +1938,10 @@ async def main():
         sys.exit("refusing to listen on a non-Tailscale address")
     await web.TCPSite(run, CONF["bind"], PORT, ssl_context=ctx).start()
     await asyncio.start_server(link, CONF["bind"], PORT + 1, ssl=ctx, limit=64 << 20)
+    door = socket.create_server((CONF["bind"], PORT + 2), backlog=64)
+    door.setblocking(False)
     log("listening on", ORIGIN)
-    await asyncio.gather(renew(ctx), watch_lists(), keep_links(), *(a.run() for a in AGENTS.values()))
+    await asyncio.gather(straight(door, run, ctx), renew(ctx), watch_lists(), keep_links(), *(a.run() for a in AGENTS.values()))
 
 
 if __name__ == "__main__":

@@ -275,6 +275,20 @@ def m_send(a):
     raise Refused("ההודעה נכתבה אבל לא נשלחה. כדאי לבדוק בטרמינל.")
 
 
+def m_now(a):
+    """Claude Code's "send now": what waits in its queue goes out right away, with the text given here, if any."""
+    s = find(a["key"])
+    if s.get("kind", "claude") != "claude":
+        raise Refused("הפעולה לא נתמכת בסשן הזה.")
+    if str(a.get("text") or "").strip():
+        m_send(a)
+    with lock_of(s["key"]):
+        if parse_ask(plain(s["pane"])):
+            raise Refused("הסשן מחכה לתשובה על שאלה. צריך לענות עליה קודם.")
+        tmux("send-keys", "-t", s["pane"], "C-x", "C-s")          # the same as Ctrl+Enter, and it works in every terminal
+    return {}
+
+
 def m_paste(a):
     """Paste into the terminal as is, without pressing Enter."""
     text = "".join(c for c in a["text"].replace("\r\n", "\n")[:200000] if c in "\n\t" or (ord(c) >= 32 and not 127 <= ord(c) < 160))
@@ -400,6 +414,9 @@ TAGS = re.compile(r"<(system-reminder|local-command-caveat|command-message|local
                   r"local-command-stderr|ide_[a-z_]+)>.*?</\1>", re.S)
 
 
+PASTED = re.compile(r"</?pasted_content[^>]{0,40}>\n?|\[Image #\d+\]\s*")
+
+
 def label_of(model):
     m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-|\[|$)", model or "")
     return f"{m.group(1).title()} {m.group(2)}" + (f".{m.group(3)}" if m.group(3) else "") if m else None
@@ -414,6 +431,9 @@ def short_tool(b):
 
 def to_items(d):
     """One transcript record -> zero or more chat items."""
+    q = d.get("attachment")
+    if d.get("type") == "attachment" and isinstance(q, dict) and q.get("type") == "queued_command":          # read in the middle of a turn
+        d = {**d, "type": "user", "message": {"content": q.get("prompt")}, "origin": q.get("origin"), "isMeta": q.get("isMeta")}
     if d.get("isSidechain") or d.get("type") not in ("user", "assistant"):
         return []
     c, uid, t = (d.get("message") or {}).get("content"), d.get("uuid"), d.get("timestamp")
@@ -444,7 +464,7 @@ def to_items(d):
         if cmd:
             arg = re.search(r"<command-args>(.*?)</command-args>", txt, re.S)
             return [{"k": "note", "text": (cmd.group(1) + " " + (arg.group(1) if arg else "")).strip()[:300], "id": uid, "t": t}]
-        txt = TAGS.sub("", txt).strip()
+        txt = PASTED.sub("", TAGS.sub("", txt)).strip()
         if txt.startswith("[Request interrupted by user"):
             return [{"k": "note", "text": "הפעולה נעצרה", "id": uid, "t": t}]
         if pics:
@@ -461,10 +481,10 @@ class Chat:
     MAX_BACK = 64 << 20
 
     def __init__(self, path):
-        self.path, self.items, self.pos, self.model = path, [], 0, None
+        self.path, self.items, self.pos, self.model, self.queue = path, [], 0, None, []
         size, back = os.path.getsize(path), 4 << 20
         while True:
-            self.items, self.model = [], None
+            self.items, self.model, self.queue = [], None, []
             with open(path, "rb") as f:
                 f.seek(max(0, size - back))
                 if size > back:
@@ -484,7 +504,7 @@ class Chat:
                     break
                 self.pos += len(line)
                 head = line[:4000]
-                if b'"user"' not in head and b'"assistant"' not in head and len(line) > 4000 and \
+                if b'"queued_command"' not in head and b'"user"' not in head and b'"assistant"' not in head and len(line) > 4000 and \
                         b'"type":"user"' not in line[-4000:] and b'"type":"assistant"' not in line[-4000:]:
                     continue
                 try:
@@ -492,6 +512,9 @@ class Chat:
                 except ValueError:
                     continue
                 if not isinstance(d, dict):
+                    continue
+                if d.get("type") == "queue-operation":
+                    self.queued(d)
                     continue
                 if d.get("type") == "assistant" and not d.get("isSidechain"):
                     lb = label_of((d.get("message") or {}).get("model"))
@@ -503,6 +526,21 @@ class Chat:
                     else:
                         self.items.append(it)
         self.items = self.items[-600:]
+
+    def queued(self, d):
+        """Messages that wait until Claude is free to read them. Those sent from Claude's own apps come without their text."""
+        op, t, q = d.get("operation"), d.get("content"), self.queue
+        if op == "enqueue":
+            q.append(t if isinstance(t, str) else None)
+        elif op == "dequeue" and q:
+            q.pop(0)
+        elif op == "remove" and q:
+            q.remove(t if t in q else None if None in q else q[0])
+        elif op == "popAll":
+            q.clear()
+
+    def waiting(self):
+        return [PASTED.sub("", t).strip()[:4000] for t in self.queue if t and not t.startswith("<task-notification")][-20:]
 
 
 CHATS = {}
@@ -527,7 +565,7 @@ def m_chat(a):
         if chosen and (not model or chosen[1] > model[1]):
             model = chosen
         r = {"items": items, "model": model and model[0], "mode": mode_of(lines), "ask": parse_ask(lines),
-             "more": bool(p) and len(c.items) > len(items)}
+             "queue": c.waiting() if p and s["status"] == "busy" else [], "more": bool(p) and len(c.items) > len(items)}
     r["sig"] = hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()[:16]
     return {"same": True} if r["sig"] == a.get("sig") else r
 

@@ -19,11 +19,20 @@ TERM = {"sig": "1", "width": 100, "cur": None, "text": f"{E}38;5;79m>{E}0m add t
         f"{E}38;5;79m●{E}0m Bash(pytest tests/test_daily_report.py)\n  48 passed in 6.1s\n\n{E}33mBash command{E}0m\n  git push origin daily-report\n\nDo you want to proceed?\n{E}38;5;79m❯ 1. Yes{E}0m\n  2. Yes, and don't ask again for git push\n  3. No"}
 
 
+QUEUE = []
+
+
 def answer(m, a):
     if m == "list":
         return LIST
+    if m in ("send", "now"):
+        if a["key"] != "checkout":
+            QUEUE[:] = [*QUEUE, a["text"]] if m == "send" else []
+        return {}
     if m == "chat":
-        return {"same": True} if a.get("sig") else CHAT if a["key"] == "checkout" else dict(CHAT, ask=None)
+        if a["key"] != "checkout" and QUEUE:
+            return dict(CHAT, ask=None, queue=list(QUEUE), sig="q" + str(len(QUEUE)))
+        return {"same": True} if a.get("sig") == "1" else CHAT if a["key"] == "checkout" else dict(CHAT, ask=None)
     if m == "screen":
         return {"same": True} if a.get("sig") else TERM
     if m == "agents":
