@@ -1,5 +1,7 @@
 <div dir="rtl">
 
+<img src="docs/icon.png" width="120" alt="Swaipi">
+
 # Swaipi (סוואיפי)
 
 **כל מודלי ה-AI המרכזיים במקום אחד.** [English](README.md)
@@ -23,16 +25,16 @@
 
 ```
 sudo tailscale set --operator=$USER
-git clone https://github.com/Dandona100/swaipi git clone <this repository> && cd swaipigit clone <this repository> && cd swaipi cd swaipi && ./install.sh
+git clone https://github.com/Dandona100/swaipi && cd swaipi && ./install.sh
 ```
 
 <div dir="rtl">
 
-ההתקנה שואלת אילו מחשבים יורשו להיכנס, ונותנת קוד חד-פעמי לרישום הראשון. מחשבים נוספים (Linux או Mac) מוסיפים מהאתר: **חיבורים > הוספת מחשב**. לעדכון: `git pull && ./install.sh`.
+פותחים את הכתובת שההתקנה מציגה ויוצרים חשבון: אימייל וסיסמה. החשבון הראשון הוא של בעל השרת, אז כדאי ליצור אותו מיד. טלפון מחברים בסריקה: **הגדרות > חיבור טלפון**. לכניסה עם Google מוסיפים מפתח משלכם ב**הגדרות > Google**. לכל אחד השרת והחשבונות שלו, ושום דבר לא עובר דרכנו. מחשבים נוספים (Linux או Mac) מוסיפים מהאתר: **חיבורים > הוספת מחשב**. לעדכון: `git pull && ./install.sh`.
 
 ## אבטחה
 
-מי שנכנס לאתר יכול לעשות כל מה שהסשנים שלכם יכולים. לכן האתר זמין רק ברשת הפרטית של Tailscale, רק למחשבים שברשימה, ועם אמצעי הזיהוי של כל מחשב. אל תחשפו אותו לאינטרנט. הפרטים המלאים נמצאים ב-[README באנגלית](README.md#security).
+מי שנכנס לאתר יכול לעשות כל מה שהסשנים שלכם יכולים. לכן האתר זמין רק ברשת הפרטית של Tailscale, רק למכשירים של חשבון Tailscale שלכם, ורק אחרי כניסה לחשבון. אל תחשפו אותו לאינטרנט. הפרטים המלאים נמצאים ב-[README באנגלית](README.md#security).
 
 ## חשבונות
 

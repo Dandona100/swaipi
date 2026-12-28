@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="120" alt="Swaipi">
+
 # Swaipi
 
 **All the leading AI models in one place.** [עברית](README.he.md)
@@ -26,10 +28,12 @@ and Claude Code on each computer that runs sessions.
 
 ```
 sudo tailscale set --operator=$USER      # once: lets Swaipi fetch its certificate without root
-git clone https://github.com/Dandona100/swaipi git clone <this repository> && cd swaipigit clone <this repository> && cd swaipi cd swaipi && ./install.sh
+git clone https://github.com/Dandona100/swaipi && cd swaipi && ./install.sh
 ```
 
-It asks which of your computers may open the site and prints a one-time code for the first registration.
+Open the address it prints and create your account: email and password. The first account owns the server, so do it right away. Phones connect by
+scanning a code: **Settings > Connect a phone**. To sign in with Google, add your own Google client under **Settings > Google**.
+Everyone runs their own server with their own accounts; nothing passes through us.
 Other computers (Linux, Mac) join from the site: **Connections > Add computer**. To update: `git pull && ./install.sh`.
 
 Swaipi sees sessions that run inside tmux and have a name (`claude --name work`). Sessions opened from the site are set up that way.
@@ -37,8 +41,9 @@ A session named `manager` is protected: it cannot be closed or restarted from th
 
 ## Security
 A person who gets into the site can do anything your sessions can do on your computers. So:
-- It listens only on the Tailscale address, never on the internet. Each request is checked with `tailscale whois` against your list.
-- Each computer registers a passkey, and the first registration needs a one-time code from the server.
+- It listens only on the Tailscale address, never on the internet. Each request is checked with `tailscale whois`: only devices of your own Tailscale user are let in.
+- There is one account per server: email and password (scrypt, limited tries), or your own Google client. The phone app then signs in with a key in the
+  phone's secure chip and Face ID. A forgotten password is replaced with a one-time code from the server.
 - Session text is never treated as HTML (Content Security Policy with Trusted Types). Messages and keys are not logged.
 - Helpers in split tasks and reviews cannot change files. Codex gets text only; files and lines that look like secrets are held back.
   That check is a pattern match and can miss some.

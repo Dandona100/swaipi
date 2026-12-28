@@ -15,18 +15,9 @@ if [ ! -e "$CONF/config.json" ]; then
   CONF="$CONF" APP="$APP" python3 - <<'Y'
 import json, os, subprocess
 st = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, check=True).stdout)
-me, peers = st["Self"], [p for p in (st.get("Peer") or {}).values() if p.get("UserID") == st["Self"]["UserID"] and not p.get("Tags")]
-print("Which computers may open the site? (numbers, separated by spaces)")
-for i, p in enumerate(peers, 1):
-    print(f"  {i}. {p['HostName']} ({p['OS']})")
-with open("/dev/tty") as tty:
-    print("> ", end="", flush=True)
-    pick = [int(x) for x in tty.readline().split() if x.isdigit() and 0 < int(x) <= len(peers)]
-nodes = {peers[i - 1]["ID"]: peers[i - 1]["HostName"] for i in pick}
-if not nodes:
-    raise SystemExit("ERROR: choose at least one computer")
+me = st["Self"]
 conf = {"name": me["DNSName"].rstrip("."), "bind": next(a for a in me["TailscaleIPs"] if "." in a), "port": 8790, "cert": os.environ["CONF"],
-        "nodes": nodes, "hosts": {"server": {"label": me["HostName"], "cmd": ["python3", "-I", os.environ["APP"] + "/agent.py"]}}}
+        "mine": True, "nodes": {}, "hosts": {"server": {"label": me["HostName"], "cmd": ["python3", "-I", os.environ["APP"] + "/agent.py"]}}}
 fd = os.open(os.environ["CONF"] + "/config.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(conf, f, ensure_ascii=False, indent=1)
@@ -42,6 +33,5 @@ if [ -z "${SWAIPI_NO_SERVICE:-}" ]; then
   systemctl --user daemon-reload && systemctl --user enable swaipi.service && systemctl --user restart swaipi.service
   loginctl enable-linger "$(id -un)" 2>/dev/null || echo "Note: to keep it running after you log out: sudo loginctl enable-linger $(id -un)"
 fi
-echo; echo "OK. Open https://$NAME:$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$CONF/config.json") on one of the computers you chose."
-echo "One-time code for registering it (10 minutes): $(SWAIPI_DIR="$CONF" "$APP/venv/bin/python" "$APP/server.py" code)"
-echo "For another code: $APP/venv/bin/python $APP/server.py code"
+echo; echo "OK. Open https://$NAME:$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$CONF/config.json") on any computer of your Tailscale account and create your account."
+echo "Do it now: the first account that is created owns this server. Forgot the password? $APP/venv/bin/python $APP/server.py code"

@@ -26,6 +26,7 @@ function toast(t) { $("toast").textContent = T(t); $("toast").hidden = false; cl
   document.title = BRAND;
 }
 const langPick = () => { const s = el("select", {class: "lang", "aria-label": T("שפה")}, Object.entries(LANGS).map(([k, t]) => el("option", {value: k, text: t}))); s.value = LANG; s.addEventListener("change", async () => { await choose("lang", s.value).catch(() => {}); location.reload() }); return s };
+const lookPick = () => { const s = el("select", {class: "lang", "aria-label": T("מראה")}, [["light", T("בהיר")], ["dark", T("כהה")], ["auto", T("כמו המכשיר")]].map(([k, t]) => el("option", {value: k, text: t}))); s.value = LOOK; s.addEventListener("change", () => { store.set("look", s.value); location.reload() }); return s };
 $("doorLang").append(langPick());
 
 /* ---- sign-in ---- */
@@ -41,16 +42,37 @@ function doorErr(e) {
   $("doorErr").textContent = e.name === "NotAllowedError" ? T("הכניסה בוטלה או שלא אושרה בזמן. אפשר לנסות שוב.") : /[א-ת]/.test(e.message) ? T(e.message) : T("הכניסה נכשלה. אפשר לנסות שוב.");
   $("doorErr").hidden = false;
 }
+let me = null;
+/* way: in = the owner's account, new = the first account on this server, reset = a new password with a code, code = register this computer */
+function doorShow(way) {
+  const acct = way !== "code", fresh = way === "new", reset = way === "reset", has = me.account;
+  $("doorErr").hidden = true; $("door").dataset.way = way;
+  $("doorTitle").textContent = T(fresh ? "יצירת החשבון שלך" : reset ? "סיסמה חדשה" : "כניסה");
+  $("doorText").textContent = T(fresh ? "השרת הזה חדש. החשבון הראשון הוא של בעל השרת, והוא נשמר רק כאן." : reset || way === "code" ? "את הקוד מקבלים באתר, במחשב שכבר מחובר: הגדרות > חיבור טלפון, או בשרת עצמו עם server.py code." : has ? "" : "עוד לא הוגדרו כאן אימייל וסיסמה. אפשר להגדיר אותם אחרי הכניסה, בהגדרות.");
+  $("acct").hidden = !(fresh || reset || way === "in" && me.password); $("codeRow").hidden = !reset; $("pcode").required = reset;
+  $("acctGo").textContent = T(fresh ? "יצירת חשבון" : reset ? "שמירה וכניסה" : "כניסה"); $("pass").autocomplete = fresh || reset ? "new-password" : "current-password"; $("pass").minLength = fresh || reset ? 10 : 0;
+  $("enrol").hidden = way !== "code"; $("google").hidden = !(me.google && (fresh || way === "in" && has)); $("login").hidden = !(way === "in" && me.enrolled);
+  $("login").className = me.password || me.google && has ? "alt" : "go";
+  $("forgot").hidden = !(way === "in" && me.password); $("useCode").hidden = way !== "in"; $("doorBack").hidden = !(way === "reset" || way === "code" && (me.account || me.enrolled));
+}
 async function door() {
   $("app").hidden = true;
-  const m = await api("/api/me").catch(e => (doorErr(e), null));
-  if (m && m.in) { $("door").hidden = true; $("app").hidden = false; connect(); return }
-  $("door").hidden = false;
-  if (!m) return;
-  $("doorText").textContent = m.enrolled ? T(`המחשב ${m.computer} רשום. הכניסה היא עם אמצעי הזיהוי של המחשב.`)
-    : T(`המחשב ${m.computer} מורשה, אבל עוד לא נרשם. צריך קוד חד-פעמי מהשרת.`);
-  $("enrol").hidden = m.enrolled; $("login").hidden = !m.enrolled;
+  me = await api("/api/me").catch(e => (doorErr(e), null));
+  if (me && me.in) { $("door").hidden = true; $("app").hidden = false; connect(); return }
+  $("door").hidden = false; if (!me) return;
+  doorShow(me.fresh ? "new" : me.account || me.enrolled ? "in" : "code");
+  const g = new URLSearchParams(location.search).get("g"); if (g) { history.replaceState(null, "", "/"); doorErr(new Error(g === "other" ? "חשבון Google הזה לא מחובר לשרת הזה." : "הכניסה עם Google לא הושלמה. אפשר לנסות שוב.")) }
 }
+const goGoogle = async link => { location.assign((await api("/api/google/start", {link})).url) };
+$("acct").addEventListener("submit", async e => {
+  e.preventDefault(); $("doorErr").hidden = true; const way = $("door").dataset.way; $("acctGo").disabled = true;
+  try { await api(way === "in" ? "/api/account/login" : "/api/account/new", {email: $("mail").value, password: $("pass").value, code: $("pcode").value}); $("pass").value = $("pcode").value = ""; await door() } catch (x) { doorErr(x) }
+  $("acctGo").disabled = false;
+});
+$("google").addEventListener("click", () => goGoogle(false).catch(doorErr));
+$("forgot").addEventListener("click", () => doorShow("reset"));
+$("useCode").addEventListener("click", () => doorShow("code"));
+$("doorBack").addEventListener("click", () => doorShow("in"));
 $("enrol").addEventListener("submit", async e => {
   e.preventDefault(); $("doorErr").hidden = true;
   try {
@@ -154,7 +176,7 @@ function onHosts(h) {
 }
 function notify(h, s, text) {
   if (!("Notification" in window) || Notification.permission !== "granted" || (document.hasFocus() && h.id === cur.host && s.key === cur.key)) return;
-  const n = new Notification(nameOf(s), {body: text, tag: h.id + "/" + s.key, icon: "/icon.svg"});
+  const n = new Notification(nameOf(s), {body: text, tag: h.id + "/" + s.key, icon: "/icon-192.png"});
   n.onclick = () => { window.focus(); cur.host = h.id; open(s.key); enter(); n.close() };
 }
 /* On a phone the list and the session are two screens; "in" shows the second one. */
@@ -458,11 +480,17 @@ for (const t of ["dragenter", "dragover", "dragleave", "drop"]) document.addEven
 });
 
 /* ---- terminal ---- */
-const C16 = ["#33483f", "#f08a7b", "#7fd1b3", "#f3bd58", "#86b8f0", "#d3a3e6", "#7fd3dc", "#d6e6df", "#7c948a", "#ffab9e", "#a3e6cd", "#ffd685", "#aed0fa", "#e5c3f2", "#a8e6ec", "#ffffff"];
+/* Programs choose their colours for a dark window. In the light look, text colours are darkened until they
+   can be read, and backgrounds are made pale. */
+const C16 = (DARK ? [0x3a3a46, 0xf08a7b, 0x8fd0a8, 0xf3bd58, 0x86b8f0, 0xd3a3e6, 0x7fd3dc, 0xececef, 0x8a8a9c, 0xffab9e, 0xa3e6cd, 0xffd685, 0xaed0fa, 0xe5c3f2, 0xa8e6ec, 0xffffff]
+  : [0x0a0a0b, 0xb3261e, 0x1a7a45, 0x8a5a00, 0x1f5fae, 0x8a3fa0, 0x0f7482, 0x5c5c6e, 0x6f6f82, 0xc23a2e, 0x1f8a4c, 0x96640a, 0x2a6cc0, 0x9a4db0, 0x15808f, 0x0a0a0b]).map(v => [v >> 16, v >> 8 & 255, v & 255]);
 function c256(n) {
-  if (n < 16) return C16[n]; if (n > 231) { const g = 8 + (n - 232) * 10; return `rgb(${g},${g},${g})` }
-  n -= 16; const f = x => x ? 55 + x * 40 : 0; return `rgb(${f(n / 36 | 0)},${f((n / 6 | 0) % 6)},${f(n % 6)})`;
+  if (n < 16) return C16[n]; if (n > 231) { const g = 8 + (n - 232) * 10; return [g, g, g] }
+  n -= 16; const f = x => x ? 55 + x * 40 : 0; return [f(n / 36 | 0), f((n / 6 | 0) % 6), f(n % 6)];
 }
+const lum = c => c.reduce((s, x, i) => s + (x / 255) ** 2.2 * [.2126, .7152, .0722][i], 0), css = c => `rgb(${c.map(Math.round)})`;
+const inkOf = c => { if (DARK) return css(c); const y = lum(c); return css(y > .75 && Math.max(...c) - Math.min(...c) < 26 ? [10, 10, 11] : y > .17 ? c.map(x => x * (.17 / y) ** (1 / 2.2)) : c) };
+const paleOf = c => css(!DARK && lum(c) < .6 ? c.map(x => 255 - (255 - x) * .15) : c);
 let st = {};
 function sgr(p) {
   p = p.split(/[;:]/).map(Number);
@@ -470,9 +498,9 @@ function sgr(p) {
     const n = p[i];
     if (!n) st = {}; else if (n === 1) st.b = 1; else if (n === 2) st.d = 1; else if (n === 3) st.i = 1; else if (n === 4) st.u = 1; else if (n === 7) st.r = 1; else if (n === 9) st.s = 1;
     else if (n === 22) st.b = st.d = 0; else if (n === 23) st.i = 0; else if (n === 24) st.u = 0; else if (n === 27) st.r = 0; else if (n === 29) st.s = 0;
-    else if (n >= 30 && n < 38) st.f = C16[n - 30]; else if (n >= 90 && n < 98) st.f = C16[n - 82]; else if (n === 39) st.f = null;
-    else if (n >= 40 && n < 48) st.g = C16[n - 40]; else if (n >= 100 && n < 108) st.g = C16[n - 92]; else if (n === 49) st.g = null;
-    else if (n === 38 || n === 48) { const k = n === 38 ? "f" : "g"; if (p[i + 1] === 5) { st[k] = c256(p[i + 2]); i += 2 } else if (p[i + 1] === 2) { st[k] = `rgb(${p[i + 2]},${p[i + 3]},${p[i + 4]})`; i += 4 } }
+    else if (n >= 30 && n < 38) st.f = inkOf(C16[n - 30]); else if (n >= 90 && n < 98) st.f = inkOf(C16[n - 82]); else if (n === 39) st.f = null;
+    else if (n >= 40 && n < 48) st.g = paleOf(C16[n - 40]); else if (n >= 100 && n < 108) st.g = paleOf(C16[n - 92]); else if (n === 49) st.g = null;
+    else if (n === 38 || n === 48) { const k = n === 38 ? "f" : "g"; const of = k === "f" ? inkOf : paleOf; if (p[i + 1] === 5) { st[k] = of(c256(p[i + 2])); i += 2 } else if (p[i + 1] === 2) { st[k] = of([p[i + 2], p[i + 3], p[i + 4]]); i += 4 } }
   }
 }
 const BOX = /[─-╿]/, HE = /[֐-׿]/g, LA = /[A-Za-z]/g;
@@ -491,7 +519,7 @@ function paint(l, after, at) {
     t = t.replace(/\x1b(\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_]|\[[\d;?]*[A-Za-z])/g, ""); if (!t) return;
     for (const part of table && he ? t.split(/([─-╿]+)/) : [t]) {
       if (!part) continue;
-      const s = el("span"), here = at == null ? -1 : at - col, f = st.r ? st.g || "#10201b" : st.f, g = st.r ? st.f || "#d6e6df" : st.g;
+      const s = el("span"), here = at == null ? -1 : at - col, f = st.r ? st.g || (DARK ? "#0a0a0b" : "#fff") : st.f, g = st.r ? st.f || (DARK ? "#ececef" : "#0a0a0b") : st.g;
       if (f) s.style.color = f; if (g) s.style.backgroundColor = g; if (st.b) s.style.fontWeight = "700"; if (st.d) s.style.opacity = ".6"; if (st.i) s.style.fontStyle = "italic";
       if (st.u || st.s) s.style.textDecoration = st.u ? "underline" : "line-through";
       if (here >= 0 && here < part.length) s.append(part.slice(0, here), el("span", {class: "cur", text: part[here]}), part.slice(here + 1)); else s.textContent = part;
@@ -558,7 +586,7 @@ $("vt").addEventListener("click", () => view(true)); $("vc").addEventListener("c
 function box(title, text, yes, fields = [], extra = []) {
   return new Promise(done => {
     const d = $("dlg"), f = el("form", {method: "dialog"}, el("h2", {text: title}), text && el("p", {text}), fields.map(x => el("label", {}, el("span", {text: x.label}), x.el)), extra,
-      el("div", {class: "end"}, yes && el("button", {class: "go", value: "yes", text: yes}), el("button", {class: "no", value: "", text: T("ביטול"), formnovalidate: true})));
+      el("div", {class: "end"}, yes && el("button", {class: "go", value: "yes", text: yes}), el("button", {class: "no", value: "", text: yes ? T("ביטול") : T("סגירה"), formnovalidate: true})));
     d.replaceChildren(f); d.returnValue = ""; d.onclose = () => done(d.returnValue === "yes"); d.showModal();
   });
 }
@@ -572,14 +600,46 @@ $("new").addEventListener("click", async () => {
   if (await box(T("סשן חדש"), null, T("פתיחה"), [{label: T("עם מי"), el: kindSel}, {label: T("שם באנגלית"), el: name}, {label: T("תיקייה"), el: dir}], old)) try { await act("new", {name: name.value, cwd: dir.value, kind: kindSel.value}, h); toast(T("הסשן נפתח. זה לוקח כמה שניות.")) } catch {}
 });
 
+/* ---- the owner's account ---- */
+function qrCode(rows) {
+  const N = "http://www.w3.org/2000/svg", s = document.createElementNS(N, "svg"), p = document.createElementNS(N, "path"), n = rows.length;
+  s.setAttribute("viewBox", `-3 -3 ${n + 6} ${n + 6}`); s.setAttribute("class", "qr"); s.setAttribute("role", "img"); s.setAttribute("aria-label", T("קוד לסריקה")); s.append(p);
+  p.setAttribute("d", rows.flatMap((r, y) => [...r].map((c, x) => c === "1" ? `M${x} ${y}h1v1h-1z` : "")).join("")); return s;
+}
+async function phone() {
+  let r; try { r = await act("phone_code", {}) } catch { return }
+  await box(T("חיבור טלפון"), T("סורקים את הקוד במצלמה של הטלפון, פותחים ב-Swaipi ולוחצים על חיבור. הטלפון צריך להיות מחובר ל-Tailscale."), null, [], [qrCode(r.qr),
+    el("p", {}, T("או מקלידים באפליקציה: ")), el("div", {class: "cmd", dir: "ltr", text: r.address + "\n" + r.code}), el("p", {class: "n", text: T("הקוד טוב ל-10 דקות ולטלפון אחד.")})]);
+}
+async function setPassword(a) {
+  const f = (t, ac) => el("input", {type: t, autocomplete: ac, dir: "ltr", required: true, minlength: ac === "new-password" ? 10 : null}), mail = f("email", "username"), old = f("password", "current-password"), one = f("password", "new-password"), two = f("password", "new-password");
+  mail.value = a.email || "";
+  if (!await box(T(a.password ? "שינוי אימייל או סיסמה" : "אימייל וסיסמה"), T("איתם נכנסים מכל מחשב או טלפון שלך. לפחות 10 תווים."), T("שמירה"), [{label: T("אימייל"), el: mail}, ...(a.password ? [{label: T("סיסמה נוכחית"), el: old}] : []), {label: T("סיסמה חדשה"), el: one}, {label: T("אותה סיסמה שוב"), el: two}])) return;
+  if (one.value !== two.value) return toast("הסיסמאות לא זהות.");
+  try { await act("account_set", {email: mail.value, old: old.value, password: one.value}); toast("נשמר"); settings() } catch {}
+}
+async function setGoogle(a) {
+  const id = el("input", {type: "text", dir: "ltr", autocomplete: "off", value: a.google || ""}), sec = el("input", {type: "password", dir: "ltr", autocomplete: "off"});
+  if (!await box(T("כניסה עם Google"), T("כל בעל שרת יוצר מפתח משלו אצל Google, פעם אחת: סוג Web application, ובשדה Authorized redirect URIs מדביקים את הכתובת הזו:"), T("שמירה"), [{label: "Client ID", el: id}, {label: "Client secret", el: sec}],
+    [el("div", {class: "cmd", dir: "ltr", text: a.back}), el("p", {}, el("a", {href: "https://console.cloud.google.com/auth/clients", target: "_blank", rel: "noopener noreferrer", text: T("פתיחת הדף של Google")}))])) return;
+  try { await act("google_set", {id: id.value, secret: sec.value}); toast("נשמר"); settings() } catch {}
+}
+async function drawAccount(S, no) {
+  let a; try { a = await ask("account", {}) } catch { return } if (no !== setNo) return;
+  const b = (t, fn) => el("button", {class: "sm", text: T(t), onclick: fn});
+  S.replaceChildren(el("h2", {text: T("החשבון שלך")}), row(T("אימייל וסיסמה"), a.password ? a.email : T("עוד לא הוגדרו"), b(a.password ? "שינוי" : "הגדרה", () => setPassword(a))),
+    row("Google", !a.google ? T("צריך מפתח של Google לשרת הזה") : a.linked ? T("מחובר") : T("המפתח מוגדר, החשבון עוד לא חובר"), a.google && !a.linked && b("חיבור החשבון שלי", () => goGoogle(true).catch(e => toast(e.message))), b(a.google ? "המפתח" : "הגדרה", () => setGoogle(a))),
+    row(T("חיבור טלפון"), T("סריקה אחת, בלי להקליד כתובת או סיסמה"), b("הצגת קוד", phone)));
+}
+
 /* ---- settings ---- */
 const row = (title, small, ...rest) => el("div", {class: "row"}, el("div", {}, title, small != null && small !== "" && el("small", {class: small === T("פעיל עכשיו") ? "now" : null, text: small})), ...rest);
 const sw = (label, on, fn) => el("button", {class: "sw", role: "switch", "aria-checked": String(on), "aria-label": label, onclick: async e => { const b = e.currentTarget, v = b.getAttribute("aria-checked") !== "true"; b.disabled = true; try { if (await fn(v) !== false) b.setAttribute("aria-checked", String(v)) } catch {} b.disabled = false }});
 let setNo = 0;
 async function settings() {
-  if (page !== "set") return; const no = ++setNo, h = host(), s = session(), S = $("set"), comp = el("div"), soft = el("div", {}, el("h2", {text: T("עדכוני תוכנה")}), el("p", {class: "n", text: T("בודקים גרסאות...")}));
-  drawSoftware(soft, no);
-  comp.append(el("h2", {text: T("מחשבים מורשים")}), el("p", {class: "n", text: T("רק מחשב שנמצא ברשימה ונרשם עם קוד יכול להיכנס.")}));
+  if (page !== "set") return; const no = ++setNo, h = host(), s = session(), S = $("set"), comp = el("div"), mine = el("div"), soft = el("div", {}, el("h2", {text: T("עדכוני תוכנה")}), el("p", {class: "n", text: T("בודקים גרסאות...")}));
+  drawSoftware(soft, no); drawAccount(mine, no);
+  comp.append(el("h2", {text: T("מחשבים מורשים")}), el("p", {class: "n", text: T("רק מחשבים וטלפונים מחשבון Tailscale שלך, ורק אחרי כניסה.")}));
   const own = s ? el("div", {}, el("h2", {text: T("הסשן הזה: ") + nameOf(s)}),
     row(T("שם"), T("השם מוצג רק באתר הזה"), el("button", {class: "sm", text: T("שינוי שם"), onclick: async () => {
       const i = el("input", {type: "text", maxlength: 40, value: nameOf(s)}); if (await box(T("שינוי שם"), T("אם משאירים ריק, חוזר השם המקורי."), T("שמירה"), [{label: T("שם"), el: i}])) try { await act("label", {key: s.key, label: i.value}); setTimeout(settings, 100) } catch {} }})),
@@ -588,11 +648,11 @@ async function settings() {
       row(T("סגירה"), T("השיחה נשמרת ואפשר לפתוח אותה שוב"), el("button", {class: "sm", text: T("סגירת הסשן"), onclick: async () => { if (await box(T(`לסגור את ${nameOf(s)}?`), T("השיחה נשמרת. אפשר לפתוח אותה שוב דרך \"סשן חדש\"."), T("סגירה"))) try { await act("close", {key: s.key}); cur.key = null; B.classList.remove("g"); clear(); toast(T("הסשן נסגר")) } catch {} }}))]) : null;
   const say = (label, k) => row(label, null, sw(label, store.get(k, false) && "Notification" in window && Notification.permission === "granted", async v => {
     if (v && (!("Notification" in window) || await Notification.requestPermission() !== "granted")) { toast(T("הדפדפן לא מרשה התראות מהאתר הזה.")); return false } store.set(k, v) }));
-  S.replaceChildren(...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
+  S.replaceChildren(mine, ...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
     soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), ...(matchMedia("(display-mode: standalone)").matches ? [] : [row(T("אפליקציה"), install ? T("Swaipi בחלון משלו, עם סמל במחשב") : T("ב-Chrome או Edge: תפריט הדפדפן ואז התקנה. ב-Safari: שיתוף ואז הוספה למסך הבית או ל-Dock"),
-      install && el("button", {class: "sm", text: T("התקנה"), onclick: async () => { install.prompt(); await install.userChoice; install = null; settings() }}))]), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
+      install && el("button", {class: "sm", text: T("התקנה"), onclick: async () => { install.prompt(); await install.userChoice; install = null; settings() }}))]), row(T("מראה"), null, lookPick()), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
   quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המחשב הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
-    c.seen && !c.this && el("button", {class: "sm", text: T("הסרת גישה"), onclick: async () => { if (await box(T(`להסיר את הגישה של ${c.name}?`), T("כדי לחזור הוא יצטרך קוד חדש מהשרת."), T("הסרה"))) try { await act("forget", {id: c.id}); settings() } catch {} }})))) }));
+    c.seen && !c.this && el("button", {class: "sm", text: T("הסרת גישה"), onclick: async () => { if (await box(T(`להסיר את הגישה של ${c.name}?`), T("כדי לחזור הוא יצטרך להיכנס שוב."), T("הסרה"))) try { await act("forget", {id: c.id}); settings() } catch {} }})))) }));
 }
 async function drawSoftware(S, no) {
   let r; try { r = await ask("software", {}) } catch (e) { if (no === setNo) S.lastChild.textContent = T(e.message); return }

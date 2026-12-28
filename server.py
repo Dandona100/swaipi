@@ -2,15 +2,16 @@
 """Swaipi: a private site for your AI coding sessions, on all your computers.
 
     server.py            run (systemd user service swaipi)
-    server.py code       print a one-time code that lets one computer enrol a passkey
+    server.py code       print a one-time code: registers a computer, or sets a new password when it was forgotten
 
 Who gets in, in this order:
   1. The network: it listens only on this machine's Tailscale address, never on 0.0.0.0.
   2. The computer: `tailscale whois` on the real peer address must return a node whose
      stable ID is in config.json. No proxy stands in front, so the address is the real one.
      Any doubt (whois fails, unknown node) closes the door.
-  3. The person: a passkey enrolled from that same computer. The first enrolment needs a
-     one-time code printed on this server.
+  3. The person: the owner's account (email and password, or Google), or a key registered from that same
+     computer (passkey, or the phone app's key). There is one account. It can be created without a code only on a
+     server where nobody has registered yet; later, only by a person who is signed in or has a one-time code.
 Sessions are read and driven through agent.py, one per machine (local, or over ssh).
 Message text and keystrokes are never logged; the log has the computer, the action and the
 session name.
@@ -52,7 +53,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.9.0"
+VERSION = "0.11.0"
 ACTIONS = {"review_scopes", "send", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -92,7 +93,7 @@ LABELS = load("labels.json", {})          # "host/key" -> the name shown on the 
 def make_code():
     raw = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(10))
     save("code.json", {"hash": sha(raw), "until": time.time() + CODE_S, "tries": 0})
-    print(f"{raw[:5]}-{raw[5:]}")
+    return f"{raw[:5]}-{raw[5:]}"
 
 
 def take_code(given):
@@ -112,13 +113,14 @@ def take_code(given):
 
 DEVICES = load("devices.json", {})          # id -> {name, sha, node, enter, added}: computers that joined with join.sh
 JOINS = {}          # sha(code) -> {name, enter, until}: kept in memory only
+MINE = load("mine.json", {})          # with "mine" in config.json: the owner's other devices that signed in, id -> name
 WHO = {}
 OWNER = {}
 
 
 def nodes():
     """The computers that may open the site: the ones in config.json, and joined ones that were given access."""
-    return {**{d["node"]: d["name"] for d in DEVICES.values() if d["enter"]}, **CONF["nodes"]}
+    return {**MINE, **{d["node"]: d["name"] for d in DEVICES.values() if d["enter"]}, **CONF.get("nodes", {})}
 
 
 async def whois(ip):
@@ -128,7 +130,7 @@ async def whois(ip):
     d = json.loads(out)
     if p.returncode or not any(a.split("/")[0] == ip for a in d["Node"]["Addresses"]):
         raise ValueError("whois")
-    return d["Node"]["StableID"], None if d["Node"].get("Tags") else d["UserProfile"]["ID"]
+    return d["Node"]["StableID"], None if d["Node"].get("Tags") else d["UserProfile"]["ID"], d["Node"].get("ComputedName") or ip
 
 
 async def owners_node(ip):
@@ -136,7 +138,7 @@ async def owners_node(ip):
     try:
         if not OWNER:
             OWNER["id"] = (await whois(CONF["bind"]))[1]
-        node, user = await whois(ip)
+        node, user, _ = await whois(ip)
         return node if user and user == OWNER["id"] else None
     except Exception as e:
         log("whois failed:", type(e).__name__)
@@ -151,9 +153,11 @@ async def node_of(ip):
         return hit[1]
     node = None
     try:
-        sid, _ = await whois(ip)
+        sid, _, name = await whois(ip)
         if sid in nodes():
             node = (sid, nodes()[sid])
+        elif CONF.get("mine") and await owners_node(ip) == sid:
+            node = (sid, name)
     except Exception as e:
         log("whois failed:", type(e).__name__)
     if len(WHO) > 200:
@@ -168,7 +172,7 @@ def login_of(req):
     now = time.time()
     if not s or s["node"] != req["node"][0] or now - s["start"] > LOGIN_S or now - s["seen"] > IDLE_S:
         return None
-    if not any(k["id"] == s["cred"] and k["node"] == s["node"] for k in KEYS):
+    if s["cred"] != acct_cred() and not any(k["id"] == s["cred"] and k["node"] == s["node"] for k in KEYS):
         return None
     if now - s["seen"] > 300:
         s["seen"] = now
@@ -221,11 +225,14 @@ def bad(text, status=400):
     return web.json_response({"err": text}, status=status)
 
 
-def set_login(req, cred):
+def set_login(req, cred, r=None):
     tok, now = secrets.token_urlsafe(32), time.time()
     LOGINS[sha(tok)] = {"node": req["node"][0], "cred": cred, "start": now, "seen": now}
     save("logins.json", LOGINS)
-    r = web.json_response({"ok": True})
+    if CONF.get("mine") and req["node"][0] not in nodes():
+        MINE[req["node"][0]] = req["node"][1]
+        save("mine.json", MINE)
+    r = r if r is not None else web.json_response({"ok": True})
     r.set_cookie(COOKIE, tok, max_age=LOGIN_S, path="/", secure=True, httponly=True, samesite="Strict")
     return r
 
@@ -238,7 +245,8 @@ def challenge(req, kind):
 
 
 async def me(req):
-    return web.json_response({"in": bool(login_of(req)), "computer": req["node"][1],
+    return web.json_response({"in": bool(login_of(req)), "computer": req["node"][1], "account": bool(ACCOUNT),
+                              "password": "hash" in ACCOUNT, "fresh": not ACCOUNT and not KEYS, "google": bool(GKEYS),
                               "enrolled": any(k["node"] == req["node"][0] and k.get("kind") != "device" for k in KEYS)})
 
 
@@ -320,12 +328,16 @@ async def device_enrol(req):
         log("wrong code", req["node"][1])
         await asyncio.sleep(1)
         return bad("הקוד שגוי או שפג תוקפו.", 403)
-    kid, now = sha(d["key"])[:32], int(time.time())
+    return set_login(req, add_device(req, d["key"]))
+
+
+def add_device(req, key):
+    kid, now = sha(key)[:32], int(time.time())
     KEYS[:] = [k for k in KEYS if k["id"] != kid]
-    KEYS.append({"node": req["node"][0], "id": kid, "key": d["key"], "kind": "device", "count": 0, "added": now, "seen": now})
+    KEYS.append({"node": req["node"][0], "id": kid, "key": key, "kind": "device", "count": 0, "added": now, "seen": now})
     save("passkeys.json", KEYS)
     log("enrolled app", req["node"][1])
-    return set_login(req, kid)
+    return kid
 
 
 async def device_start(req):
@@ -353,6 +365,246 @@ async def device_finish(req):
     save("passkeys.json", KEYS)
     log("signed in app", req["node"][1])
     return set_login(req, k["id"])
+
+
+# ---- the owner's account: email and password, or Google -------------------------------------------------
+
+GKEYS = load("google.json", {})          # {id, secret}: the Google client that this server's owner made for it
+ACCOUNT = load("account.json", {})          # {email, salt, hash, google, v}; v changes with the password and ends older sign-ins
+MISSES = []          # (time, node) of wrong passwords
+MISS_S, MISS_NODE, MISS_ALL = 900, 5, 20
+GOOGLE = {}          # state -> a Google sign-in that has started
+GOOGLE_DONE = {}          # sha(token) -> one that finished, waiting for the phone app to collect it
+
+
+def acct_cred():
+    return "acct:" + ACCOUNT["v"] if ACCOUNT else None
+
+
+def scrypt(pw, salt):
+    return hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=1 << 15, r=8, p=3, maxmem=128 << 20).hex()
+
+
+def blocked(node):
+    now = time.monotonic()
+    MISSES[:] = [m for m in MISSES if now - m[0] < MISS_S]
+    return len(MISSES) >= MISS_ALL or sum(m[1] == node for m in MISSES) >= MISS_NODE
+
+
+async def right_password(req, pw):
+    """Counts the try before checking it, so that parallel tries cannot get past the limit."""
+    miss = (time.monotonic(), req["node"][0])
+    MISSES.append(miss)
+    known = "hash" in ACCOUNT
+    got = await asyncio.to_thread(scrypt, str(pw)[:200], ACCOUNT["salt"] if known else "00" * 16)
+    if not known or not hmac.compare_digest(got, ACCOUNT["hash"]):
+        return False
+    if miss in MISSES:
+        MISSES.remove(miss)
+    return True
+
+
+def account_bad(email, pw):
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", str(email).strip()[:200]):
+        return "כתובת האימייל לא תקינה."
+    if not 10 <= len(str(pw)) <= 200:
+        return "הסיסמה צריכה להיות באורך 10 תווים לפחות."
+    return None
+
+
+async def account_save(email, pw):
+    """Returns an error text, or None when it was saved. Other password sign-ins end."""
+    err = account_bad(email, pw)
+    if err:
+        return err
+    email, pw = str(email).strip().lower()[:200], str(pw)
+    salt = secrets.token_hex(16)
+    ACCOUNT.update(email=email, salt=salt, hash=await asyncio.to_thread(scrypt, pw, salt), v=secrets.token_hex(8))
+    save("account.json", ACCOUNT)
+    drop_account_logins()
+    return None
+
+
+def drop_account_logins():
+    for t in [t for t, v in LOGINS.items() if v["cred"].startswith("acct:") and v["cred"] != acct_cred()]:
+        del LOGINS[t]
+    save("logins.json", LOGINS)
+
+
+def key_ok(d):
+    """The phone app adds its key, so that the next sign-ins use Face ID."""
+    if d.get("key"):
+        device_key(d["key"])
+    return d.get("key")
+
+
+async def account_new(req):
+    """The first account on a new server, or a new password for a person with a one-time code."""
+    d = await req.json()
+    try:
+        key = key_ok(d)
+    except (TypeError, ValueError):
+        return bad("הבקשה לא תקינה.")
+    err = account_bad(d.get("email", ""), d.get("password", ""))          # before the code is used up
+    if err:
+        return bad(err)
+    if ACCOUNT or KEYS:
+        if not take_code(d.get("code", "")):
+            log("wrong code", req["node"][1])
+            await asyncio.sleep(1)
+            return bad("הקוד שגוי או שפג תוקפו.", 403)
+    await account_save(d["email"], d["password"])
+    log("account set", req["node"][1])
+    return set_login(req, add_device(req, key) if key else acct_cred())
+
+
+async def account_login(req):
+    d = await req.json()
+    try:
+        key = key_ok(d)
+    except (TypeError, ValueError):
+        return bad("הבקשה לא תקינה.")
+    if blocked(req["node"][0]):
+        return bad("יותר מדי ניסיונות. אפשר לנסות שוב בעוד רבע שעה.", 429)
+    same = hmac.compare_digest(str(d.get("email", "")).strip().lower().encode(), ACCOUNT.get("email", "").encode())
+    right = await right_password(req, d.get("password", ""))
+    if not right or not same:
+        if right:
+            MISSES.append((time.monotonic(), req["node"][0]))
+        log("wrong password", req["node"][1])
+        return bad("האימייל או הסיסמה לא נכונים.", 403)
+    log("signed in with password", req["node"][1])
+    return set_login(req, add_device(req, key) if key else acct_cred())
+
+
+async def account_do(m, a, c):
+    """From a person who is already signed in."""
+    if m == "account":
+        return {"ok": True, "r": {"email": ACCOUNT.get("email"), "password": "hash" in ACCOUNT, "linked": "google" in ACCOUNT,
+                                  "google": GKEYS.get("id"), "address": HOST, "back": ORIGIN + "/api/google/back"}}
+    if m == "phone_code":
+        import segno
+        code = make_code()
+        qr = segno.make(f"swaipi://enrol?s={HOST}&c={code}", error="m", micro=False)
+        log(c.req["node"][1], "phone code")
+        return {"ok": True, "r": {"code": code, "address": HOST, "qr": ["".join("1" if x else "0" for x in row) for row in qr.matrix]}}
+    if m == "google_set":
+        gid, sec = str(a.get("id", "")).strip(), str(a.get("secret", "")).strip()
+        if gid and not (re.fullmatch(r"[\w.-]{10,200}\.apps\.googleusercontent\.com", gid) and re.fullmatch(r"[\w-]{10,200}", sec)):
+            return {"ok": False, "err": "המזהה או הסוד של Google לא תקינים."}
+        GKEYS.clear()
+        GKEYS.update({"id": gid, "secret": sec} if gid else {})
+        save("google.json", GKEYS)
+        log(c.req["node"][1], "google client", "set" if gid else "removed")
+        return {"ok": True, "r": {}}
+    if m != "account_set":
+        return {"ok": False, "err": "פעולה לא מוכרת."}
+    if "hash" in ACCOUNT:
+        if blocked(c.req["node"][0]):
+            return {"ok": False, "err": "יותר מדי ניסיונות. אפשר לנסות שוב בעוד רבע שעה."}
+        if not await right_password(c.req, a.get("old", "")):
+            return {"ok": False, "err": "הסיסמה הנוכחית לא נכונה."}
+    mine = login_of(c.req)
+    err = await account_save(a.get("email", ""), a.get("password", ""))
+    if err:
+        return {"ok": False, "err": err}
+    if mine and mine["cred"].startswith("acct:"):          # this page stays signed in
+        LOGINS[sha(c.req.cookies[COOKIE])] = {**mine, "cred": acct_cred()}
+        save("logins.json", LOGINS)
+    log(c.req["node"][1], "account set")
+    return {"ok": True, "r": {}}
+
+
+async def google_start(req):
+    """Answers with Google's address. app: the hash of a secret that stays in the phone app."""
+    g, d = GKEYS, await req.json()
+    if not g:
+        return bad("כניסה עם Google עוד לא הוגדרה בשרת.")
+    link = bool(d.get("link"))
+    if link and not login_of(req):
+        return bad("צריך להיכנס.", 401)
+    now = time.monotonic()
+    for k in [k for k, v in GOOGLE.items() if now - v["at"] > 600]:
+        del GOOGLE[k]
+    if len(GOOGLE) > 50:
+        return bad("יותר מדי ניסיונות. אפשר לנסות שוב בעוד רבע שעה.", 429)
+    state, ver, nonce = (secrets.token_urlsafe(32) for _ in range(3))
+    GOOGLE[state] = {"node": req["node"][0], "ver": ver, "nonce": nonce, "link": link, "app": str(d.get("app") or "")[:64], "at": now}
+    from urllib.parse import urlencode
+    q = {"client_id": g["id"], "redirect_uri": ORIGIN + "/api/google/back", "response_type": "code", "scope": "openid email", "state": state,
+         "nonce": nonce, "code_challenge_method": "S256", "prompt": "select_account",
+         "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(ver.encode()).digest()).rstrip(b"=").decode()}
+    r = web.json_response({"url": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(q)})
+    r.set_cookie("__Host-g", sha(state), max_age=600, path="/", secure=True, httponly=True, samesite="Lax")
+    return r
+
+
+async def google_claims(code, p):
+    g = GKEYS
+    async with ClientSession(timeout=ClientTimeout(total=20)) as s, s.post(GOOGLE_TOKEN, data={
+            "code": code, "client_id": g["id"], "client_secret": g["secret"], "redirect_uri": ORIGIN + "/api/google/back",
+            "grant_type": "authorization_code", "code_verifier": p["ver"]}) as r:
+        if r.status != 200:
+            raise ValueError(f"google {r.status}")
+        t = (await r.json())["id_token"].split(".")[1]
+    c = json.loads(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)))          # straight from Google over TLS
+    if (c["aud"] != g["id"] or c["iss"] not in ("https://accounts.google.com", "accounts.google.com") or c["exp"] < time.time()
+            or not hmac.compare_digest(str(c.get("nonce")), p["nonce"]) or c.get("email_verified") is not True):
+        raise ValueError("claims")
+    return c
+
+
+GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
+
+
+async def google_back(req):
+    p = GOOGLE.pop(req.query.get("state", ""), None)
+
+    def go(where):
+        return web.Response(status=302, headers={"Location": where})
+    if (not p or p["node"] != req["node"][0] or time.monotonic() - p["at"] > 600
+            or not p["app"] and req.cookies.get("__Host-g") != sha(req.query["state"])):
+        return go("/?g=fail")
+    fail = "swaipi://google?e=" if p["app"] else "/?g="
+    try:
+        c = await google_claims(req.query["code"], p)
+    except Exception as e:
+        log("google sign-in failed", req["node"][1], type(e).__name__)
+        return go(fail + "fail")
+    mail = c["email"].lower()
+    sure = mail.endswith("@gmail.com") or bool(c.get("hd"))          # only then does Google itself own the address
+    if ACCOUNT.get("google") != c["sub"]:
+        if not (p["link"] or not ACCOUNT and not KEYS or sure and "google" not in ACCOUNT and ACCOUNT.get("email") == mail):
+            log("another google account", req["node"][1])
+            return go(fail + "other")
+        ACCOUNT.setdefault("email", mail)
+        ACCOUNT.setdefault("v", secrets.token_hex(8))
+        ACCOUNT["google"] = c["sub"]
+        save("account.json", ACCOUNT)
+        log("google linked", req["node"][1])
+    if p["link"]:
+        return go("/")
+    log("signed in with google", req["node"][1])
+    if p["app"]:
+        tok, now = secrets.token_urlsafe(32), time.monotonic()
+        for k in [k for k, v in GOOGLE_DONE.items() if now - v["at"] > 120]:
+            del GOOGLE_DONE[k]
+        GOOGLE_DONE[sha(tok)] = {"node": p["node"], "app": p["app"], "at": now}
+        return go("swaipi://google?t=" + tok)
+    return set_login(req, acct_cred(), go("/"))
+
+
+async def google_finish(req):
+    """The phone app collects its sign-in with the secret whose hash it sent at the start."""
+    d = await req.json()
+    g = GOOGLE_DONE.pop(sha(str(d.get("t", ""))), None)
+    try:
+        key = key_ok(d)
+    except (TypeError, ValueError):
+        return bad("הבקשה לא תקינה.")
+    if not g or not key or g["node"] != req["node"][0] or time.monotonic() - g["at"] > 120 or not hmac.compare_digest(g["app"], sha(str(d.get("secret", "")))):
+        return bad("הכניסה נכשלה. אפשר לנסות שוב.", 403)
+    return set_login(req, add_device(req, key))
 
 
 # ---- agents ------------------------------------------------------------------------------------------
@@ -1179,16 +1431,107 @@ def hosts_now():
             for a in AGENTS.values()]
 
 
+# ---- notifications to the phone app ------------------------------------------------------------------------
+# Through Apple, so only a fixed sentence goes out: never a session's name, a question or any text from it.
+# Needs apns.p8 in the config folder and "apns": {"key": KEY_ID, "team": TEAM_ID, "topic": BUNDLE_ID} in config.json.
+
+PUSH = load("push.json", {})          # device token -> {node, cred, lang, env, done}
+PUSH_TEXT = {"wait": {"he": "סשן מחכה לתשובה שלך", "en": "A session is waiting for your answer", "fr": "Une session attend votre réponse"},
+             "done": {"he": "סשן סיים לעבוד", "en": "A session has finished", "fr": "Une session a terminé"}}
+PUSH_STATE, PUSH_JWT = {}, {"t": 0, "v": ""}
+
+
+def push_ready():
+    return bool(CONF.get("apns")) and os.path.exists(os.path.join(DIR, "apns.p8"))
+
+
+def apns_token():
+    if time.time() - PUSH_JWT["t"] > 2400:          # Apple wants a token that is 20 to 60 minutes old at most
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+        with open(os.path.join(DIR, "apns.p8"), "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), None)
+        b = lambda x: base64.urlsafe_b64encode(x).rstrip(b"=")
+        head = b(json.dumps({"alg": "ES256", "kid": CONF["apns"]["key"]}).encode()) + b"." + b(json.dumps({"iss": CONF["apns"]["team"], "iat": int(time.time())}).encode())
+        r, s = utils.decode_dss_signature(key.sign(head, ec.ECDSA(hashes.SHA256())))
+        PUSH_JWT.update(t=time.time(), v=(head + b"." + b(r.to_bytes(32, "big") + s.to_bytes(32, "big"))).decode())
+    return PUSH_JWT["v"]
+
+
+async def push_send(kind, place, waits):
+    import httpx
+    async with httpx.AsyncClient(http2=True, timeout=20) as c:
+        for tok, d in list(PUSH.items()):
+            if not any(k["id"] == d["cred"] and k["node"] == d["node"] for k in KEYS):          # the phone's access was removed
+                PUSH.pop(tok)
+                continue
+            if kind == "done" and not d.get("done"):
+                continue
+            host = "api.sandbox.push.apple.com" if d["env"] == "dev" else "api.push.apple.com"
+            try:
+                r = await c.post(f"https://{host}/3/device/{tok}", headers={
+                    "authorization": "bearer " + apns_token(), "apns-topic": CONF["apns"]["topic"], "apns-push-type": "alert",
+                    "apns-priority": "10", "apns-expiration": str(int(time.time()) + 3600), "apns-collapse-id": sha(place)[:32]},
+                    json={"aps": {"alert": {"title": "Swaipi", "body": PUSH_TEXT[kind].get(d["lang"], PUSH_TEXT[kind]["en"])}, "sound": "default", "badge": waits},
+                          "p": place_id(place)})
+                if r.status_code == 410 or r.status_code == 400 and "BadDeviceToken" in r.text:
+                    PUSH.pop(tok, None)
+                elif r.status_code != 200:
+                    log("push", r.status_code, r.text[:100])
+            except (httpx.HTTPError, ValueError, OSError) as e:
+                log("push", type(e).__name__)
+    save("push.json", PUSH)
+
+
+def place_id(place):
+    """What the notification carries instead of a session's name; the app turns it back after signing in."""
+    return sha("place " + place)[:16]
+
+
+async def push_look():
+    """After each look at the sessions: who began to wait, or finished."""
+    waits, now = 0, {}
+    for a in AGENTS.values():
+        for s in a.sessions or []:
+            now[f"{a.id}/{s['key']}"] = s["status"]
+            waits += s["status"] == "waiting"
+    for place, st in now.items():
+        was = PUSH_STATE.get(place)
+        kind = "wait" if st == "waiting" and was and was != "waiting" else "done" if st == "idle" and was == "busy" else None
+        if kind and not any(c.view and f"{c.view['host']}/{c.view['key']}" == place for c in CLIENTS):          # someone is looking at it now
+            t = asyncio.create_task(push_send(kind, place, waits))
+            REVIEW_JOBS.add(t)
+            t.add_done_callback(REVIEW_JOBS.discard)
+    PUSH_STATE.update(now)
+
+
+async def push_do(d, a, c):
+    if d["m"] == "push_places":
+        return {"ok": True, "r": {place_id(f"{x.id}/{s['key']}"): f"{x.id}/{s['key']}" for x in AGENTS.values() for s in x.sessions or []}}
+    tok = str(a["token"]).lower()
+    if not re.fullmatch(r"[0-9a-f]{64,200}", tok):
+        return {"ok": False, "err": "הבקשה לא תקינה."}
+    if a.get("on"):
+        PUSH[tok] = {"node": c.req["node"][0], "cred": c.cred, "lang": str(a.get("lang"))[:2], "env": "dev" if a.get("env") == "dev" else "prod", "done": bool(a.get("done"))}
+    else:
+        PUSH.pop(tok, None)
+    save("push.json", PUSH)
+    return {"ok": True, "r": {"ready": push_ready()}}
+
+
 async def watch_lists():
     """While someone is signed in: the session list of every machine, every 2 seconds."""
     async def one(a):
         r = await a.call("list", {}, 15)
         a.sessions = r["r"] if r["ok"] else None
     while True:
-        if CLIENTS:
+        push = bool(PUSH) and push_ready()
+        if CLIENTS or push:
             await asyncio.gather(*(one(a) for a in AGENTS.values()))
             await tell_all()
-        await asyncio.sleep(2)
+            if push:
+                await push_look()
+        await asyncio.sleep(2 if CLIENTS else 5)
 
 
 async def tell_all():
@@ -1250,7 +1593,7 @@ async def act(c, d):
         return {"ok": True, "r": {}}
     if m == "computers":
         return {"ok": True, "r": [{"id": i, "name": n, "this": i == node[0],
-                                   "seen": max((k["seen"] for k in KEYS if k["node"] == i), default=None)}
+                                   "seen": max((k["seen"] for k in [*KEYS, *LOGINS.values()] if k["node"] == i), default=None)}
                                   for i, n in nodes().items()]}
     if m == "forget":
         KEYS[:] = [k for k in KEYS if k["node"] != a["id"]]
@@ -1259,12 +1602,18 @@ async def act(c, d):
         save("passkeys.json", KEYS)
         save("logins.json", LOGINS)
         log(node[1], "removed access of", nodes().get(a["id"]))
+        if MINE.pop(a["id"], None):
+            save("mine.json", MINE)
         for o in list(CLIENTS):
             if o.req["node"][0] == a["id"]:
                 await o.ws.close()
         return {"ok": True, "r": {}}
+    if m in ("account", "account_set", "phone_code", "google_set"):
+        return await account_do(m, a, c)
     if m == "software":
         return await software()
+    if m in ("push_set", "push_places"):
+        return await push_do(d, a, c)
     if m in ("join_new", "join_del"):
         return await join_do(d, a, node)
     if m in CHAT_DO:
@@ -1375,11 +1724,13 @@ async def main():
     app = web.Application(middlewares=[gate], client_max_size=64 << 10)
     app.add_routes([
         web.get("/", page("index.html", "text/html")), web.get("/app.js", page("app.js", "text/javascript")), web.get("/i18n.js", page("i18n.js", "text/javascript")),
-        web.get("/app.css", page("app.css", "text/css")), web.get("/icon.svg", page("icon.svg", "image/svg+xml")),
+        web.get("/app.css", page("app.css", "text/css")),
         web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
         *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
         web.get("/ws", ws), web.get("/chatfile/{fid}", chat_image), web.get("/api/me", me), web.post("/api/logout", logout),
         web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
+        web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
+        web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),
         web.post("/api/login/start", login_start), web.post("/api/device/enrol", device_enrol),
         web.post("/api/device/start", device_start), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)])
     run = web.AppRunner(app, access_log=None)
@@ -1395,6 +1746,6 @@ async def main():
 if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1:] == ["code"]:
-        make_code()
+        print(make_code())
     else:
         asyncio.run(main())
