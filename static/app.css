@@ -121,3 +121,9 @@ body:not(.in) .main,body.in .side{display:none}.main{margin:0;border-radius:0;pa
 .chat,.set{padding:18px 14px}.write{padding:0 10px 10px}.me{max-width:92%}.bar{flex-wrap:wrap}.bar .chip{padding:6px}
 .box textarea,.dlg input,.set input,select{font-size:16px}.row{flex-wrap:wrap}.row>div:first-child{flex:1 1 200px}.term pre{padding:14px}.keys{padding:10px}.keys span{display:none}.foot{display:grid;grid-template-columns:1fr 1fr}
 }
+/* ---- files ---- */
+.brand{text-align:left}.door .brand{text-align:center}
+.tray{display:flex;gap:8px;flex-wrap:wrap;padding-bottom:10px}.file{display:flex;align-items:center;gap:9px;background:var(--ground);border-radius:12px;padding:6px 8px;max-width:260px;font-size:14px;color:var(--ink)}.file img{width:44px;height:44px;object-fit:cover;border-radius:8px}.file bdi{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.file.up{opacity:.65}.file small{color:var(--soft);white-space:nowrap}
+.ext{display:grid;place-items:center;min-width:44px;height:44px;border-radius:8px;background:var(--pine-tint);color:var(--pine);font-size:12px;font-weight:700;text-transform:uppercase}.x{width:26px;height:26px;border-radius:50%;font-size:19px;line-height:1;color:var(--soft);flex:none}.x:hover{background:#fff;color:var(--ink)}
+.pics{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.pics:first-child{margin-top:0}.pic{max-width:240px;max-height:240px;border-radius:12px;display:block}
+.dropHint{position:fixed;inset:14px;border:3px dashed var(--pine);border-radius:22px;background:#e0ede7e6;display:none;place-items:center;z-index:9;pointer-events:none;color:var(--pine);font-size:24px}body.dropping .dropHint{display:grid}

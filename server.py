@@ -52,7 +52,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.7.0"
+VERSION = "0.9.0"
 ACTIONS = {"review_scopes", "send", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -180,7 +180,7 @@ def login_of(req):
 
 SECURITY = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                               "img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
+                               "img-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
                                "require-trusted-types-for 'script'; trusted-types 'none'",
     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
     "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin",
@@ -239,7 +239,7 @@ def challenge(req, kind):
 
 async def me(req):
     return web.json_response({"in": bool(login_of(req)), "computer": req["node"][1],
-                              "enrolled": any(k["node"] == req["node"][0] for k in KEYS)})
+                              "enrolled": any(k["node"] == req["node"][0] and k.get("kind") != "device" for k in KEYS)})
 
 
 async def enrol_start(req):
@@ -272,7 +272,7 @@ async def enrol_finish(req):
 
 
 async def login_start(req):
-    mine = [k for k in KEYS if k["node"] == req["node"][0]]
+    mine = [k for k in KEYS if k["node"] == req["node"][0] and k.get("kind") != "device"]
     if not mine:
         return bad("המחשב הזה עוד לא נרשם.", 403)
     o = generate_authentication_options(
@@ -285,7 +285,7 @@ async def login_start(req):
 async def login_finish(req):
     try:
         cred = await req.json()
-        k = next(k for k in KEYS if k["id"] == cred["id"] and k["node"] == req["node"][0])
+        k = next(k for k in KEYS if k["id"] == cred["id"] and k["node"] == req["node"][0] and k.get("kind") != "device")
         v = verify_authentication_response(
             credential=cred, expected_challenge=challenge(req, "login"), expected_rp_id=NAME, expected_origin=ORIGIN,
             credential_public_key=base64url_to_bytes(k["key"]), credential_current_sign_count=k["count"],
@@ -296,6 +296,62 @@ async def login_finish(req):
     k["count"], k["seen"] = v.new_sign_count, int(time.time())
     save("passkeys.json", KEYS)
     log("signed in", req["node"][1])
+    return set_login(req, k["id"])
+
+
+# ---- the phone app: a key made in the phone's secure chip, used only after Face ID or the passcode ------------
+
+def device_key(raw):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    b = base64.b64decode(raw, validate=True)
+    if len(b) != 65:
+        raise ValueError("key")
+    return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b)
+
+
+async def device_enrol(req):
+    d = await req.json()
+    try:
+        device_key(d["key"])
+    except (KeyError, TypeError, ValueError) as e:
+        log("bad app key", req["node"][1], type(e).__name__, e)
+        return bad("הבקשה לא תקינה.")
+    if not take_code(d.get("code", "")):
+        log("wrong code", req["node"][1])
+        await asyncio.sleep(1)
+        return bad("הקוד שגוי או שפג תוקפו.", 403)
+    kid, now = sha(d["key"])[:32], int(time.time())
+    KEYS[:] = [k for k in KEYS if k["id"] != kid]
+    KEYS.append({"node": req["node"][0], "id": kid, "key": d["key"], "kind": "device", "count": 0, "added": now, "seen": now})
+    save("passkeys.json", KEYS)
+    log("enrolled app", req["node"][1])
+    return set_login(req, kid)
+
+
+async def device_start(req):
+    c = secrets.token_bytes(32)
+    CHALLENGES[req["node"][0]] = ("device", c, time.monotonic())
+    return web.json_response({"challenge": base64.b64encode(c).decode()})
+
+
+async def device_finish(req):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    try:
+        d = await req.json()
+        c = challenge(req, "device")
+        k = next(k for k in KEYS if k["id"] == d["id"] and k["node"] == req["node"][0] and k.get("kind") == "device")
+        device_key(k["key"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi login\n{ORIGIN}\n".encode() + c,
+                                    ec.ECDSA(hashes.SHA256()))
+    except StopIteration:
+        return bad("המחשב הזה עוד לא נרשם.", 403)
+    except (InvalidSignature, KeyError, TypeError, ValueError) as e:
+        log("app sign-in failed", req["node"][1], type(e).__name__)
+        return bad("הכניסה נכשלה. אפשר לנסות שוב.", 403)
+    k["seen"] = int(time.time())
+    save("passkeys.json", KEYS)
+    log("signed in app", req["node"][1])
     return set_login(req, k["id"])
 
 
@@ -760,12 +816,121 @@ async def chat_del(a):
     p = os.path.join(DIR, chat_file(a["id"]))
     if a["id"] in CHAT_BUSY:
         return {"ok": False, "err": "השיחה עוד מחכה לתשובה."}
-    if os.path.exists(p):
+    c = load(chat_file(a["id"]), None)
+    if c:
         os.remove(p)
+        kinds = load("chatfiles.json", {})
+        for f in [f for m in c["msgs"] for f in m.get("files", [])]:
+            if kinds.pop(f["id"], None) and os.path.exists(file_path(f["id"])):
+                os.remove(file_path(f["id"]))
+        save("chatfiles.json", kinds)
     return {"ok": True, "r": {}}
 
 
+# ---- files in a plain chat: kept here beside the chats, given to a model only with the message they belong to ------
+
+CHAT_FILES = os.path.join(DIR, "chatfiles")
+IMAGE = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+FILES_PER_REPLY = 12 << 20
+
+
+def file_path(fid):
+    if not re.fullmatch(r"[0-9a-f]{32}", str(fid)):
+        raise ValueError("bad id")
+    return os.path.join(CHAT_FILES, fid)
+
+
+def kind_of(name, data):
+    """image / pdf / text by what the bytes are, not only by the name; None: nothing a model can read."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:5] == b"%PDF-":
+        return "application/pdf"
+    try:
+        return "text/plain" if b"\0" not in data and data.decode() is not None and len(data) <= 400_000 else None
+    except UnicodeDecodeError:
+        return None
+
+
+async def chat_upload(a):
+    data = base64.b64decode(a["data"], validate=True)
+    name = re.sub(r"[\x00-\x1f/\\\\<>\"]", "_", str(a["name"]))[-100:] or "file"
+    if len(data) > MAX_FILE:
+        return {"ok": False, "err": "הקובץ גדול מדי. אפשר לצרף עד 10MB."}
+    kind = kind_of(name, data)
+    if not kind:
+        return {"ok": False, "err": "בצ'אט אפשר לצרף תמונות, PDF וקובצי טקסט."}
+    os.makedirs(CHAT_FILES, mode=0o700, exist_ok=True)
+    fid = secrets.token_hex(16)
+    with os.fdopen(os.open(file_path(fid), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(data)
+    save_kind = load("chatfiles.json", {})
+    save_kind[fid] = {"name": name, "type": kind, "at": int(time.time())}
+    save("chatfiles.json", save_kind)
+    return {"ok": True, "r": {"path": fid, "name": name, "type": kind}}
+
+
+async def chat_image(req):
+    """An attached picture, for the page. Only real pictures: anything else could be opened as a document."""
+    if not login_of(req):
+        return bad("צריך להיכנס.", 401)
+    fid = req.match_info["fid"]
+    f = load("chatfiles.json", {}).get(fid)
+    if not f or f["type"] not in IMAGE.values():
+        return web.Response(status=404)
+    with open(file_path(fid), "rb") as h:
+        return web.Response(body=h.read(), content_type=f["type"])
+
+
+def with_files(msgs):
+    """The messages with the bytes of their files, newest first until the limit; older files are only named."""
+    left, out = FILES_PER_REPLY, []
+    for m in reversed(msgs):
+        got, names = [], []
+        for f in m.get("files", []):
+            try:
+                size = os.path.getsize(file_path(f["id"]))
+            except OSError:
+                size = left + 1
+            if size <= left:
+                left -= size
+                with open(file_path(f["id"]), "rb") as h:
+                    got.append({**f, "data": h.read()})
+            else:
+                names.append(f["name"])
+        text = m["content"] + "".join(f"\n[earlier attachment, not included: {n}]" for n in names)
+        text += "".join(f"\n\n<file name={json.dumps(f['name'], ensure_ascii=False)}>\n{f['data'].decode()}\n</file>" for f in got if f["type"] == "text/plain")
+        out.insert(0, {"role": m["role"], "content": text, "files": [f for f in got if f["type"] != "text/plain"]})
+    return out
+
+
+def for_api(p, msgs):
+    out = []
+    for m in msgs:
+        if not m["files"]:
+            out.append({"role": m["role"], "content": m["content"]})
+            continue
+        parts = []
+        for f in m["files"]:
+            b = base64.b64encode(f["data"]).decode()
+            if p == "anthropic":
+                parts.append({"type": "image" if f["type"] in IMAGE.values() else "document", "source": {"type": "base64", "media_type": f["type"], "data": b}})
+            elif f["type"] in IMAGE.values():
+                parts.append({"type": "input_image", "image_url": f"data:{f['type']};base64,{b}"})
+            else:
+                raise RuntimeError("קובצי PDF נתמכים כרגע רק עם Claude.")
+        out.append({"role": m["role"], "content": parts + [{"type": "text" if p == "anthropic" else "input_text", "text": m["content"] or "-"}]})
+    return out
+
+
 async def api_reply(p, model, msgs):
+    msgs = for_api(p, msgs)
     key = API[p]["key"]
     if p == "anthropic":
         import anthropic
@@ -807,14 +972,23 @@ async def sub_reply(who, model, msgs, lang):
             break
     else:
         raise RuntimeError("Codex לא מחובר באף מחשב." if who == "codex" else "Claude לא מחובר באף מחשב.")
+    files, seen = [], set()
+    for m in msgs:
+        for f in m["files"]:
+            if who == "codex" and f["type"] not in IMAGE.values():
+                raise RuntimeError("קובצי PDF נתמכים כרגע רק עם Claude.")
+            name = f["name"] if f["name"] not in seen else f"{len(files)}-{f['name']}"
+            seen.add(name)
+            files.append({"name": name, "data": base64.b64encode(f["data"]).decode()})
+            m["content"] += f"\n[attached file: {name}]"
     told, size = [], 0
     for m in reversed(msgs):          # the newest messages that fit
         size += len(m["content"])
         if size > 150000 and told:
             break
         told.insert(0, f"<{m['role']}>\n{m['content']}\n</{m['role']}>")
-    r = await a.call("say", {"id": secrets.token_hex(6), "who": who, "model": model, "text":
-                             "This is a plain chat with a person. You have no tools or files here. Reply to the last user message, in the "
+    r = await a.call("say", {"id": secrets.token_hex(6), "who": who, "model": model, "files": files, "text":
+                             "This is a plain chat with a person. " + ("The files they attached are in the current folder; look at them before you reply. " if files and who == "claude" else "The images they attached are included. " if files else "You have no tools or files here. ") + "Reply to the last user message, in the "
                              "language it is written in, in Markdown. Put the reply in \"reply\".\n\n" + "\n".join(told)}, 660)
     if not r["ok"]:
         raise RuntimeError(r["err"])
@@ -823,26 +997,28 @@ async def sub_reply(who, model, msgs, lang):
 
 async def chat_send(a):
     text, who, model = str(a["text"]).strip(), a["who"], str(a.get("model") or "")
-    if not text or len(text) > 200000:
+    kinds, ids = load("chatfiles.json", {}), [str(x) for x in a.get("files") or []][:8]
+    if not text and not ids or len(text) > 200000 or any(i not in kinds for i in ids):
         return {"ok": False, "err": "הבקשה לא תקינה."}
+    files = [{"id": i, "name": kinds[i]["name"], "type": kinds[i]["type"]} for i in ids]
     if not (who == "codex" or who == "claude" and model in SUBSCRIPTION["claude"] or who in API and model in API[who]["models"]):
         return {"ok": False, "err": "אין מודל כזה."}
     os.makedirs(CHATS, mode=0o700, exist_ok=True)
     now = int(time.time())
     c = load(chat_file(a["id"]), None) if a.get("id") else None
-    c = c or {"id": secrets.token_hex(8), "title": text.split("\n")[0][:60], "at": now, "msgs": []}
+    c = c or {"id": secrets.token_hex(8), "title": (text.split("\n")[0] or files[0]["name"])[:60], "at": now, "msgs": []}
     if c["id"] in CHAT_BUSY:
         return {"ok": False, "err": "השיחה עוד מחכה לתשובה."}
     if c["msgs"] and c["msgs"][-1]["role"] == "user":          # the last one got no answer: this replaces it
         c["msgs"].pop()
-    c["msgs"].append({"role": "user", "content": text, "at": now})
+    c["msgs"].append({"role": "user", "content": text, "at": now, **({"files": files} if files else {})})
     c.update(at=now, who=who, model=model)
     save(chat_file(c["id"]), c)
     CHAT_BUSY.add(c["id"])
 
     async def work():
         try:
-            msgs = [{"role": m["role"], "content": m["content"]} for m in c["msgs"]]
+            msgs = with_files(c["msgs"])
             t = await (api_reply(who, model, msgs) if who in API else sub_reply(who, model, msgs, None))
             if not t.strip():
                 raise RuntimeError("המודל לא החזיר תשובה.")
@@ -860,7 +1036,7 @@ async def chat_send(a):
 
 
 CHAT_DO = {"key_set": key_set, "key_del": key_del, "key_list": key_list, "chat_list": chat_list, "chat_open": chat_open,
-           "chat_del": chat_del, "chat_send": chat_send, "prefs": lambda a: prefs(a)}
+           "chat_del": chat_del, "chat_send": chat_send, "chat_upload": chat_upload, "prefs": lambda a: prefs(a)}
 
 
 class Joined(Agent):
@@ -1202,9 +1378,10 @@ async def main():
         web.get("/app.css", page("app.css", "text/css")), web.get("/icon.svg", page("icon.svg", "image/svg+xml")),
         web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
         *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
-        web.get("/ws", ws), web.get("/api/me", me), web.post("/api/logout", logout),
+        web.get("/ws", ws), web.get("/chatfile/{fid}", chat_image), web.get("/api/me", me), web.post("/api/logout", logout),
         web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
-        web.post("/api/login/start", login_start), web.post("/api/login/finish", login_finish)])
+        web.post("/api/login/start", login_start), web.post("/api/device/enrol", device_enrol),
+        web.post("/api/device/start", device_start), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)])
     run = web.AppRunner(app, access_log=None)
     await run.setup()
     if not CONF["bind"].startswith("100."):

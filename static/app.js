@@ -173,7 +173,7 @@ function open(key) {
   if (key !== cur.key) { drafts.set(cur.host + "/" + cur.key, $("tx").value) }
   cur.key = key; openOf[cur.host] = key; store.set("open", openOf); store.set("host", cur.host);
   $("tx").value = drafts.get(cur.host + "/" + key) || "";
-  B.classList.remove("g"); clearInterval(tick); setNo++; count = 80; clear(); draw(); watch();
+  B.classList.remove("g"); clearInterval(tick); setNo++; count = 80; clear(); draw(); showTray(); watch();
 }
 const drafts = new Map();
 function clear() { shown = []; $("msgs").replaceChildren(); $("ask").replaceChildren(); $("review").replaceChildren(); revSig = ""; $("split").replaceChildren(); splitSig = ""; askFp = null; $("older").hidden = true; rows = []; $("pre").replaceChildren(); $("empty").hidden = true; info = {} }
@@ -420,31 +420,42 @@ for (const [id, m, key] of [["model", "model", "label"], ["mode", "mode", "mode"
   try { await act(m, {key: cur.key, [key]: v}); info[id] = v } catch {} finally { busyChip = null; e.target.dataset.sig = ""; e.target.blur(); chips(); watch() }
 });
 async function send() {
-  const t = $("tx").value.trim(); if (!t || $("send").disabled) return;
-  const at = {...cur}, e = el("div", {class: "me sending", text: t});
+  const words = $("tx").value.trim(), box = files(); if (!words && !box.all.length || $("send").disabled) return; if (!box.ready()) return toast("הקבצים עוד עולים. רגע אחד.");
+  const sent = box.take(), t = [words, ...sent.map(f => f.path)].filter(Boolean).join("\n"), at = {...cur}, e = el("div", {class: "me sending", text: t});
   $("tx").value = ""; $("send").disabled = true; $("msgs").append(e); $("chat").scrollTop = $("chat").scrollHeight;
   try { await act("send", {key: at.key, text: t}, at.host) }
-  catch { e.remove(); if (cur.key === at.key && cur.host === at.host) $("tx").value = t + ($("tx").value ? "\n" + $("tx").value : ""); else drafts.set(at.host + "/" + at.key, t) }
+  catch { e.remove(); if (cur.key === at.key && cur.host === at.host) $("tx").value = words + ($("tx").value ? "\n" + $("tx").value : ""); else drafts.set(at.host + "/" + at.key, words); box.put(sent) }
   finally { $("send").disabled = false }
 }
 $("f").addEventListener("submit", e => { e.preventDefault(); send() });
 $("tx").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } });
 $("stop").addEventListener("click", () => quiet(act("stop", {key: cur.key})));
-async function attach(files) {
-  for (const f of files) {
-    if (f.size > 10 << 20) { toast(T("הקובץ גדול מדי. אפשר לצרף עד 10MB.")); continue }
-    toast(T("מעלים את ") + f.name);
-    const url = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(f) });
-    const at = cur.host + "/" + cur.key;
-    try { const r = await act("upload", {name: f.name || "image.png", data: url.slice(url.indexOf(",") + 1)});
-      if (at === cur.host + "/" + cur.key) $("tx").value += ($("tx").value && !/\s$/.test($("tx").value) ? " " : "") + r.path + " "; toast(T("הקובץ צורף")) } catch {}
-  }
-  $("tx").focus();
+/* Files on their way: shown as chips with a small picture, sent with the message. "up" uploads one and returns {path}. */
+function tray(up) {
+  const E = el("div", {class: "tray", hidden: true}), all = []; let changed = () => {};
+  const draw = () => { E.hidden = !all.length; E.replaceChildren(...all.map(f => el("div", {class: "file" + (f.path ? "" : " up")}, f.url ? Object.assign(new Image(), {src: f.url, alt: ""}) : el("span", {class: "ext", text: (f.name.split(".").pop() || "").slice(0, 4)}),
+    el("bdi", {text: f.name}), f.path ? null : el("small", {text: T("מעלים...")}), el("button", {type: "button", class: "x", "aria-label": T(`הסרת ${f.name}`), text: "×", onclick: () => drop(f)})))); changed() };
+  const drop = f => { const i = all.indexOf(f); if (i >= 0) all.splice(i, 1); f.url && URL.revokeObjectURL(f.url); draw() };
+  const add = async files => { for (const x of files) {
+    if (x.size > 10 << 20) { toast("הקובץ גדול מדי. אפשר לצרף עד 10MB."); continue } if (all.length >= 8) { toast("אפשר לצרף עד 8 קבצים בהודעה."); break }
+    const name = x.name && x.name !== "image.png" ? x.name : `image-${new Date().toTimeString().slice(0, 8).replaceAll(":", "")}.png`, f = {name, url: /^image\/(png|jpe?g|gif|webp)$/.test(x.type) ? URL.createObjectURL(x) : null}; all.push(f); draw();
+    const data = await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(",") + 1)); r.onerror = () => ok(null); r.readAsDataURL(x) });
+    try { if (data == null) throw 0; const r = await up(name, data); f.path = r.path; draw() } catch (e) { if (e === 0) toast("לא הצלחתי לקרוא את הקובץ."); drop(f) } } };
+  return {E, add, all, ready: () => all.every(f => f.path), onchange: f => changed = f, take() { const t = all.splice(0); draw(); return t }, put(t) { all.unshift(...t); draw() }};
 }
-$("attach").addEventListener("click", () => $("file").click());
-$("file").addEventListener("change", e => { attach([...e.target.files]); e.target.value = "" });
-$("tx").addEventListener("paste", e => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); attach(f) } });
-for (const t of ["dragover", "dragleave", "drop"]) $("box").addEventListener(t, e => { e.preventDefault(); $("box").classList.toggle("drop", t === "dragover"); if (t === "drop") attach([...e.dataTransfer.files]) });
+const trays = new Map();          // one for each session, as with drafts
+function files() { const at = cur.host + "/" + cur.key, {host, key} = cur; if (!trays.has(at)) trays.set(at, tray((name, data) => act("upload", {name, data}, host))); return trays.get(at) }
+function showTray() { $("tray").replaceChildren(...(cur.key ? [files().E] : [])) }
+const picker = add => { const i = el("input", {type: "file", multiple: true}); i.addEventListener("change", () => add([...i.files])); i.click() };
+/* Where a pasted or dropped file goes: the chat page, or the open session. */
+let talkTray = null;
+const target = () => B.classList.contains("g") ? page === "talk" ? talkTray : null : cur.key && !B.classList.contains("t") && !other() ? files() : null;
+$("attach").addEventListener("click", () => picker(f => files().add(f)));
+document.addEventListener("paste", e => { const f = [...e.clipboardData?.files || []], t = f.length && !$("dlg").open && target(); if (t) { e.preventDefault(); t.add(f) } });
+for (const t of ["dragenter", "dragover", "dragleave", "drop"]) document.addEventListener(t, e => {
+  if (![...e.dataTransfer?.types || []].includes("Files")) return; e.preventDefault(); const to = target();
+  B.classList.toggle("dropping", !!to && t !== "drop" && !(t === "dragleave" && !e.relatedTarget)); if (t === "drop" && to) to.add([...e.dataTransfer.files]);
+});
 
 /* ---- terminal ---- */
 const C16 = ["#33483f", "#f08a7b", "#7fd1b3", "#f3bd58", "#86b8f0", "#d3a3e6", "#7fd3dc", "#d6e6df", "#7c948a", "#ffab9e", "#a3e6cd", "#ffd685", "#aed0fa", "#e5c3f2", "#a8e6ec", "#ffffff"];
@@ -669,13 +680,15 @@ async function talk() {
   const pick = el("select", {class: "chip", "aria-label": T("מודל")}, eng.map(([v, t]) => el("option", {value: v, text: t}))), saved = store.get("talkWith", eng[0][0]); pick.value = eng.some(e => e[0] === saved) ? saved : eng[0][0]; pick.addEventListener("change", () => quiet(choose("talkWith", pick.value)));
   const msgs = el("div", {class: "col"}), tx = el("textarea", {"aria-label": T("הודעה"), placeholder: T("כתבו הודעה")}), go = el("button", {class: "go", text: T("שליחה")}), list = el("select", {class: "lang", "aria-label": T("שיחות קודמות")});
   const fillList = () => { list.replaceChildren(el("option", {value: "", text: T("שיחה חדשה")}), ...L.chats.map(c => el("option", {value: c.id, text: c.title}))); list.value = talkId || "" };
-  const paint = c => { msgs.replaceChildren(...(c?.msgs || []).map(m => m.role === "user" ? flow(el("div", {class: "me", text: m.content})) : el("div", {class: "it"}, rich(m.content), el("small", {class: "by", text: m.by === "codex" ? "Codex" : nice(m.by)}))), c?.busy ? el("div", {class: "note", text: T("חושב...")}) : c?.err ? el("div", {class: "note", text: T(c.err)}) : ""); go.disabled = !!c?.busy; const p = S.parentElement; p.scrollTop = p.scrollHeight };
+  const shown = f => f.type.startsWith("image/") ? Object.assign(new Image(), {src: "/chatfile/" + f.id, alt: f.name, className: "pic"}) : el("div", {class: "file"}, el("span", {class: "ext", text: f.name.split(".").pop().slice(0, 4)}), el("bdi", {text: f.name}));
+  const up = talkTray = tray((name, data) => act("chat_upload", {name, data}));
+  const paint = c => { msgs.replaceChildren(...(c?.msgs || []).map(m => m.role === "user" ? flow(el("div", {class: "me"}, m.content, m.files ? el("div", {class: "pics"}, m.files.map(shown)) : null)) : el("div", {class: "it"}, rich(m.content), el("small", {class: "by", text: m.by === "codex" ? "Codex" : nice(m.by)}))), c?.busy ? el("div", {class: "note", text: T("חושב...")}) : c?.err ? el("div", {class: "note", text: T(c.err)}) : ""); go.disabled = !!c?.busy; const p = S.parentElement; p.scrollTop = p.scrollHeight };
   const load = async () => { const id = talkId; let c = id && await ask("chat_open", {id}).catch(() => null); if (!here("talk", no) || id !== talkId) return; paint(c); while (c?.busy) { await new Promise(r => setTimeout(r, 1200)); if (!here("talk", no) || id !== talkId) return; const n = await ask("chat_open", {id}).catch(() => null); if (n && !n.busy) paint(n); c = n || c } };
-  const send = async () => { const t = tx.value.trim(); if (!t || go.disabled) return; go.disabled = true; const [who, model] = pick.value.split("|"); try { const r = await act("chat_send", {id: talkId, text: t, who, model}); tx.value = ""; if (r.id !== talkId) { talkId = r.id; L = await ask("chat_list", {}); fillList() } load() } catch { go.disabled = false } };
+  const send = async () => { const t = tx.value.trim(); if (!t && !up.all.length || go.disabled) return; if (!up.ready()) return toast("הקבצים עוד עולים. רגע אחד."); go.disabled = true; const sent = up.take(); const [who, model] = pick.value.split("|"); try { const r = await act("chat_send", {id: talkId, text: t, who, model, files: sent.map(f => f.path)}); tx.value = ""; if (r.id !== talkId) { talkId = r.id; L = await ask("chat_list", {}); fillList() } load() } catch { go.disabled = false; up.put(sent) } };
   tx.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } }); go.addEventListener("click", send);
   list.addEventListener("change", () => { talkId = list.value || null; load() }); fillList();
   S.replaceChildren(el("div", {class: "talkTop"}, list, el("button", {class: "sm", text: T("מחיקה"), onclick: async () => { if (!talkId || !await box(T("למחוק את השיחה?"), T("אי אפשר לשחזר אותה."), T("מחיקה"))) return; try { await act("chat_del", {id: talkId}); talkId = null; talk() } catch {} }})), msgs,
-    el("div", {class: "box stick"}, tx, el("div", {class: "bar"}, pick, go)));
+    el("div", {class: "box stick"}, up.E, tx, el("div", {class: "bar"}, el("button", {type: "button", class: "chip", text: T("צירוף קובץ"), onclick: () => picker(up.add)}), pick, go)));
   load(); tx.focus();
 }
 

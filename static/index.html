@@ -15,10 +15,10 @@
 <div class="line" id="off" role="status" hidden>אין חיבור לאתר. מתחברים מחדש...</div>
 <div class="empty" id="empty" hidden></div>
 <section class="chat" id="chat"><div class="col"><button class="chip older" id="older" hidden>הודעות קודמות</button><div class="col" id="msgs"></div><div id="review"></div><div id="split"></div><div id="ask"></div></div></section>
-<form class="write" id="f"><div class="box" id="box"><textarea id="tx" aria-label="הודעה" placeholder="כתבו הודעה"></textarea><div class="bar">
-<button type="button" class="chip" id="attach">צירוף קובץ</button><input type="file" id="file" hidden><button type="button" class="chip" id="doSplit">פיצול</button>
+<form class="write" id="f"><div class="box" id="box"><div id="tray"></div><textarea id="tx" aria-label="הודעה" placeholder="כתבו הודעה"></textarea><div class="bar">
+<button type="button" class="chip" id="attach">צירוף קובץ</button><button type="button" class="chip" id="doSplit">פיצול</button>
 <select class="chip" id="model" aria-label="מודל"></select><select class="chip" id="mode" aria-label="הרשאות"></select><button class="go" id="send">שליחה</button></div></div></form>
 <section class="term"><pre id="pre" tabindex="0" aria-label="טרמינל"></pre><div class="keys" id="keys"><span>אפשר להקליד ישר בתוך החלון</span></div></section>
 <section class="set"><div class="col" id="set"></div></section></main></div>
-<dialog class="dlg" id="dlg"></dialog><div class="toast" id="toast" role="status" hidden></div>
+<div class="dropHint" aria-hidden="true"><b>משחררים כאן כדי לצרף</b></div><dialog class="dlg" id="dlg"></dialog><div class="toast" id="toast" role="status" hidden></div>
 </body></html>

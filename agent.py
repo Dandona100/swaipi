@@ -813,7 +813,7 @@ def finish(rid, cmd, text, cwd, minutes):
     return p.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
-def run_codex(rid, text, schema, minutes=15):
+def run_codex(rid, text, schema, minutes=15, images=()):
     """Codex with text only: no shell, no connectors, an empty folder."""
     with tempfile.TemporaryDirectory(prefix="cw-codex-") as t:
         with open(os.path.join(t, "schema.json"), "w") as f:
@@ -821,7 +821,7 @@ def run_codex(rid, text, schema, minutes=15):
         work, out = os.path.join(t, "empty"), os.path.join(t, "out.json")
         os.mkdir(work)
         rc, said, err = finish(rid, [
-            "codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "-C", work,
+            "codex", "exec", *[x for p in images for x in ("-i", p)], "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "-C", work,
             "-s", "read-only", "--disable", "apps", "--disable", "plugins", "--disable", "shell_tool",
             "--output-schema", os.path.join(t, "schema.json"), "-o", out, "-"], text, work, minutes)
         try:
@@ -899,12 +899,19 @@ SAY = {"type": "object", "additionalProperties": False, "required": ["reply"], "
 
 
 def m_say(a):
-    """One reply in a plain chat: no files, no tools."""
-    if a["who"] == "codex":
-        return run_codex(a["id"], a["text"], SAY, 10)
-    if not re.fullmatch(r"claude-[a-z0-9-]{3,40}", a["model"]):
+    """One reply in a plain chat. It sees only the files the person attached, put in a folder of their own."""
+    if a["who"] != "codex" and not re.fullmatch(r"claude-[a-z0-9-]{3,40}", a["model"]):
         raise Refused("אין מודל כזה.")
-    return run_claude(a["id"], a["text"], SAY, a["model"], None, 10)
+    with tempfile.TemporaryDirectory(prefix="cw-chat-") as t:
+        paths = []
+        for f in a.get("files", []):
+            p = os.path.join(t, re.sub(r"[^\w.\-]", "_", os.path.basename(f["name"])).lstrip(".")[-90:] or "file")
+            with open(p, "wb") as h:
+                h.write(base64.b64decode(f["data"], validate=True))
+            paths.append(p)
+        if a["who"] == "codex":
+            return run_codex(a["id"], a["text"], SAY, 10, paths)
+        return run_claude(a["id"], a["text"], SAY, a["model"], t if paths else None, 10)
 
 
 # ---- agents at work ----------------------------------------------------------------------------------
