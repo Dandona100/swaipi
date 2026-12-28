@@ -1,0 +1,8 @@
+{
+ "name": "server.your-tailnet.ts.net",
+ "bind": "100.x.y.z",
+ "port": 8790,
+ "cert": "~/.config/swaipi",
+ "nodes": {"nXXXXXXXXXCNTRL": "My laptop"},
+ "hosts": {"server": {"label": "Server", "cmd": ["python3", "-I", "~/.local/share/swaipi/agent.py"]}}
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Swaipi - your AI coding sessions on one private site
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/swaipi/venv/bin/python %h/.local/share/swaipi/server.py
+Restart=always
+RestartSec=15
+MemoryMax=400M
+CPUQuota=100%
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

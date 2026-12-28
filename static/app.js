@@ -1,0 +1,675 @@
+"use strict";
+/* Swaipi page. Everything that comes from a session is put in the page with textContent
+   only: the server's Trusted Types policy makes the browser refuse any HTML string. */
+const BRAND = "Swaipi";
+const $ = i => document.getElementById(i), B = document.body;
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "text") e.textContent = v; else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...kids.flat().filter(k => k != null && k !== false));
+  return e;
+}
+const store = {get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } },
+               set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)) } catch {} }};
+let toastT;
+function toast(t) { $("toast").textContent = T(t); $("toast").hidden = false; clearTimeout(toastT); toastT = setTimeout(() => $("toast").hidden = true, 6000) }
+
+/* ---- language: the page's own text is translated where it stands ---- */
+{
+  const walk = document.createTreeWalker(B, NodeFilter.SHOW_TEXT); let n;
+  while ((n = walk.nextNode())) { const t = n.nodeValue.trim(); if (t) n.nodeValue = n.nodeValue.replace(t, () => T(t)) }
+  for (const a of ["aria-label", "placeholder"]) document.querySelectorAll(`[${a}]`).forEach(e => e.setAttribute(a, T(e.getAttribute(a))));
+  document.title = BRAND;
+}
+const langPick = () => { const s = el("select", {class: "lang", "aria-label": T("שפה")}, Object.entries(LANGS).map(([k, t]) => el("option", {value: k, text: t}))); s.value = LANG; s.addEventListener("change", async () => { await choose("lang", s.value).catch(() => {}); location.reload() }); return s };
+$("doorLang").append(langPick());
+
+/* ---- sign-in ---- */
+const b2u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const u2b = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const d = await r.json().catch(() => ({err: T("אין גישה מהמחשב הזה.")}));
+  if (!r.ok) throw new Error(d.err || T("הפעולה נכשלה."));
+  return d;
+}
+function doorErr(e) {
+  $("doorErr").textContent = e.name === "NotAllowedError" ? T("הכניסה בוטלה או שלא אושרה בזמן. אפשר לנסות שוב.") : /[א-ת]/.test(e.message) ? T(e.message) : T("הכניסה נכשלה. אפשר לנסות שוב.");
+  $("doorErr").hidden = false;
+}
+async function door() {
+  $("app").hidden = true;
+  const m = await api("/api/me").catch(e => (doorErr(e), null));
+  if (m && m.in) { $("door").hidden = true; $("app").hidden = false; connect(); return }
+  $("door").hidden = false;
+  if (!m) return;
+  $("doorText").textContent = m.enrolled ? T(`המחשב ${m.computer} רשום. הכניסה היא עם אמצעי הזיהוי של המחשב.`)
+    : T(`המחשב ${m.computer} מורשה, אבל עוד לא נרשם. צריך קוד חד-פעמי מהשרת.`);
+  $("enrol").hidden = m.enrolled; $("login").hidden = !m.enrolled;
+}
+$("enrol").addEventListener("submit", async e => {
+  e.preventDefault(); $("doorErr").hidden = true;
+  try {
+    const o = await api("/api/enrol/start", {code: $("code").value});
+    o.challenge = u2b(o.challenge); o.user.id = u2b(o.user.id);
+    o.excludeCredentials = (o.excludeCredentials || []).map(c => ({...c, id: u2b(c.id)}));
+    const c = await navigator.credentials.create({publicKey: o});
+    await api("/api/enrol/finish", {id: c.id, rawId: b2u(c.rawId), type: c.type, response: {
+      clientDataJSON: b2u(c.response.clientDataJSON), attestationObject: b2u(c.response.attestationObject)}});
+    door();
+  } catch (x) { doorErr(x) }
+});
+$("login").addEventListener("click", async () => {
+  $("doorErr").hidden = true;
+  try {
+    const o = await api("/api/login/start", {});
+    o.challenge = u2b(o.challenge); o.allowCredentials = (o.allowCredentials || []).map(c => ({...c, id: u2b(c.id)}));
+    const c = await navigator.credentials.get({publicKey: o}), r = c.response;
+    await api("/api/login/finish", {id: c.id, rawId: b2u(c.rawId), type: c.type, response: {
+      clientDataJSON: b2u(r.clientDataJSON), authenticatorData: b2u(r.authenticatorData), signature: b2u(r.signature),
+      userHandle: r.userHandle ? b2u(r.userHandle) : null}});
+    door();
+  } catch (x) { doorErr(x) }
+});
+
+/* ---- connection ---- */
+let sock, seq = 0, tries = 0, viewNo = 0;
+const waiting = new Map();
+function connect() {
+  sock = new WebSocket(`wss://${location.host}/ws`);
+  sock.onopen = () => { tries = 0; $("off").hidden = true; watch(); quiet(ask("prefs", {}).then(followPrefs)) };
+  sock.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.t === "res") { const w = waiting.get(d.n); waiting.delete(d.n); if (w) d.ok ? w[0](d.r) : w[1](new Error(d.err)) }
+    else if (d.t === "hosts") onHosts(d.hosts);
+    else if (d.v !== viewNo) return;
+    else if (d.t === "chat") onChat(d.d);
+    else if (d.t === "screen") onScreen(d.d);
+    else if (d.t === "gone") { $("empty").textContent = T(d.err); $("empty").hidden = false; }
+  };
+  sock.onclose = async () => {
+    for (const w of waiting.values()) w[1](new Error(T("החיבור נותק. כדאי לבדוק אם הפעולה בוצעה.")));
+    waiting.clear();
+    $("off").hidden = false;
+    await new Promise(r => setTimeout(r, Math.min(15000, 800 * 2 ** tries++)));
+    const m = await api("/api/me").catch(() => null);
+    m && !m.in ? door() : connect();
+  };
+}
+function ask(m, a, host = cur.host) {
+  return new Promise((ok, no) => {
+    if (!sock || sock.readyState !== 1) return no(new Error(T("אין חיבור לאתר.")));
+    waiting.set(++seq, [ok, no]);
+    sock.send(JSON.stringify({t: "do", n: seq, m, host, a}));
+  });
+}
+const act = (m, a, host) => ask(m, a, host).catch(e => (toast(e.message), Promise.reject(e)));
+const quiet = p => p.catch(() => {});
+
+/* choices kept on the server, so every computer opens the same way */
+function followPrefs(p) {
+  for (const k of ["lang", "autoSplit", "talkWith"]) if (k in p) store.set(k, p[k]);
+  if (p.lang && LANGS[p.lang] && p.lang !== LANG) location.reload();
+}
+function choose(k, v) { store.set(k, v); return ask("prefs", {set: {[k]: v}}) }
+
+/* ---- list ---- */
+let hosts = [], cur = {host: store.get("host", null), key: null}, count = 80, before = new Map();
+const openOf = store.get("open", {});
+const NICE = {"permission prompt": T("מבקש אישור לפעולה"), "input needed": T("שאל שאלה")};
+function ago(t) {
+  const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (m < 1) return T("עכשיו"); if (m === 1) return T("לפני דקה"); if (m < 60) return T(`לפני ${m} דקות`);
+  const h = Math.round(m / 60); if (h === 1) return T("לפני שעה"); if (h === 2) return T("לפני שעתיים"); if (h < 24) return T(`לפני ${h} שעות`);
+  const d = Math.round(h / 24); return d === 1 ? T("אתמול") : d === 2 ? T("לפני יומיים") : T(`לפני ${d} ימים`);
+}
+const kind = s => s.status === "waiting" ? "wait" : s.status === "busy" ? "work" : "idle";
+function line(s) {
+  const k = kind(s);
+  if (k === "wait") return NICE[s.waitingFor] || T("מחכה לתשובה");
+  if (k === "work") { const m = s.since ? Math.round((Date.now() - s.since) / 60000) : 0; return m < 2 ? T("עובד") : T(`עובד כבר ${m} דקות`) }
+  return s.since ? T("סיים ") + ago(s.since) : T("פנוי");
+}
+const nameOf = s => s.label || s.name;
+const host = () => hosts.find(h => h.id === cur.host);
+const other = () => (session()?.kind || "claude") !== "claude";
+const session = () => host()?.sessions.find(s => s.key === cur.key);
+function onHosts(h) {
+  hosts = h;
+  if (!host()) cur.host = (hosts.find(x => x.up) || hosts[0])?.id;
+  if (!cur.key) pick();
+  for (const x of hosts) for (const s of x.sessions) {
+    const id = x.id + "/" + s.key, k = kind(s), was = before.get(id);
+    if (was && was !== k) {
+      if (k === "wait" && store.get("nWait", false)) notify(x, s, T("מחכה לתשובה שלך"));
+      if (k === "idle" && was === "work" && store.get("nDone", false)) notify(x, s, T("סיים לעבוד"));
+    }
+    before.set(id, k);
+  }
+  draw();
+}
+function notify(h, s, text) {
+  if (!("Notification" in window) || Notification.permission !== "granted" || (document.hasFocus() && h.id === cur.host && s.key === cur.key)) return;
+  const n = new Notification(nameOf(s), {body: text, tag: h.id + "/" + s.key, icon: "/icon.svg"});
+  n.onclick = () => { window.focus(); cur.host = h.id; open(s.key); n.close() };
+}
+function pick() {
+  const h = host(); if (!h) return;
+  const want = openOf[h.id], s = h.sessions.find(s => s.key === want) || h.sessions.find(s => kind(s) === "wait") || h.sessions[0];
+  if (s) open(s.key);
+}
+function open(key) {
+  if (key !== cur.key) { drafts.set(cur.host + "/" + cur.key, $("tx").value) }
+  cur.key = key; openOf[cur.host] = key; store.set("open", openOf); store.set("host", cur.host);
+  $("tx").value = drafts.get(cur.host + "/" + key) || "";
+  B.classList.remove("g"); clearInterval(tick); setNo++; count = 80; clear(); draw(); watch();
+}
+const drafts = new Map();
+function clear() { shown = []; $("msgs").replaceChildren(); $("ask").replaceChildren(); $("review").replaceChildren(); revSig = ""; $("split").replaceChildren(); splitSig = ""; askFp = null; $("older").hidden = true; rows = []; $("pre").replaceChildren(); $("empty").hidden = true; info = {} }
+function watch() {
+  viewNo++;
+  const on = cur.key && !B.classList.contains("g") && !document.hidden;
+  if (sock && sock.readyState === 1) sock.send(JSON.stringify({t: "view", view: on ? {host: cur.host, key: cur.key, view: B.classList.contains("t") || other() ? "term" : "chat", v: viewNo, n: count} : null}));
+}
+document.addEventListener("visibilitychange", watch);
+let listSig = "";
+function draw() {
+  const g = B.classList.contains("g"), s = session(), h = host();
+  const sig = JSON.stringify([cur, g, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s)])])]);
+  if (sig !== listSig) {
+    listSig = sig;
+    const focus = document.activeElement?.dataset?.key;
+    $("pc").replaceChildren(...hosts.map(h => el("button", {"aria-pressed": String(h.id === cur.host), "data-down": !h.up, text: T(h.label),
+      title: h.up ? null : T("אין חיבור למחשב הזה"), onclick: () => { cur.host = h.id; cur.key = null; store.set("host", h.id); clear(); pick(); draw(); watch() }})));
+    const out = [];
+    for (const [k, t] of [["wait", T("מחכים לכם")], ["work", T("עובדים")], ["idle", T("פנויים")]]) {
+      const r = (h?.sessions || []).filter(s => kind(s) === k);
+      if (r.length) out.push(el("h2", {text: t}), ...r.map(s => el("button", {class: "s", "data-key": s.key, "aria-current": String(s.key === cur.key && !g), onclick: () => open(s.key)},
+        el("i", {class: "lamp " + k}), el("div", {}, el("b", {text: nameOf(s)}), el("span", {text: (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)})))));
+    }
+    if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T("אין כרגע חיבור למחשב הזה")}));
+    $("list").replaceChildren(...out);
+    if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.key === focus)?.focus();
+  }
+  $("ttl").textContent = g ? T(PAGES[page]) : s ? nameOf(s) : cur.key ? T("הסשן לא פעיל כרגע") : "";
+  $("sub").textContent = g ? "" : s ? line(s) : "";
+  $("stop").hidden = g || !s || s.status !== "busy";
+  const waits = hosts.reduce((n, h) => n + h.sessions.filter(s => kind(s) === "wait").length, 0);
+  document.title = waits ? `(${waits}) ${BRAND}` : BRAND;
+  B.classList.toggle("x", !g && !!s && other());
+  $("rev").hidden = g || !s || other(); $("rev").disabled = s?.review?.state === "run";
+  drawReview(s?.review); drawSplit(s?.split);
+  if (s && !$("empty").hidden) { $("empty").hidden = true; watch() }
+  chips();
+}
+setInterval(draw, 30000);
+
+/* ---- conversation ---- */
+let shown = [], info = {}, askFp = null;
+function inline(t) {
+  const out = [], re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https:\/\/[^\s)]+)\)|(https:\/\/[^\s<>()"']+[^\s<>()"'.,;:!?])/g;
+  let at = 0, m;
+  while ((m = re.exec(t))) {
+    out.push(t.slice(at, m.index)); at = re.lastIndex;
+    if (m[1]) out.push(el("code", {text: m[1]})); else if (m[2]) out.push(el("b", {}, inline(m[2])));
+    else out.push(el("a", {href: m[4] || m[5], target: "_blank", rel: "noopener noreferrer", title: m[4], text: m[3] || m[5]}));
+  }
+  out.push(t.slice(at));
+  return out.filter(x => x !== "").flatMap(x => typeof x === "string" ? x.split(/<br\s*\/?>/i).flatMap((y, n) => n ? [el("br"), y] : [y]) : [x]);
+}
+/* Direction by what the text mostly is, not by its first word: a Hebrew sentence may open with "Codex". */
+function flow(e) {
+  let t = ""; const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); while (w.nextNode()) if (!w.currentNode.parentElement.closest("code")) t += w.currentNode.nodeValue;
+  const he = (t.match(/[\u0590-\u05ff]/g) || []).length, la = (t.match(/[A-Za-z\u00c0-\u024f]/g) || []).length;
+  if (he || la) e.dir = he >= la * .4 ? "rtl" : "ltr"; return e;
+}
+function rich(t) { const out = blocks(t); for (const e of out) if (e.tagName !== "PRE") { flow(e); e.querySelectorAll("td,th").forEach(flow) } return out }
+function blocks(t) {
+  const out = [], L = t.split("\n"); let i = 0;
+  const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+  while (i < L.length) {
+    const l = L[i]; let m;
+    if ((m = l.match(/^\s*(```+|~~~+)/))) {
+      const b = []; for (i++; i < L.length && !L[i].trim().startsWith(m[1]); i++) b.push(L[i]);
+      i++; out.push(el("pre", {}, el("code", {text: b.join("\n")})));
+    } else if (/^\s*\|.*\|/.test(l) && /^\s*\|?[\s:|-]+$/.test(L[i + 1] || "") && (L[i + 1] || "").includes("-")) {
+      const head = cells(l), body = []; for (i += 2; i < L.length && /^\s*\|/.test(L[i]); i++) body.push(cells(L[i]));
+      out.push(el("div", {class: "tb"}, el("table", {}, el("tr", {}, head.map(c => el("th", {}, inline(c)))), body.map(r => el("tr", {}, r.map(c => el("td", {}, inline(c))))))));
+    } else if ((m = l.match(/^#{1,6}\s+(.*)/))) { out.push(el("h3", {}, inline(m[1]))); i++ }
+    else if (/^\s*>/.test(l)) { const b = []; for (; i < L.length && /^\s*>/.test(L[i]); i++) b.push(L[i].replace(/^\s*>\s?/, "")); out.push(el("blockquote", {}, rich(b.join("\n")))) }
+    else if ((m = l.match(/^\s*([-*]|\d+[.)])\s+/))) {
+      const num = /\d/.test(m[1]), it = [], from = parseInt(m[1]);
+      for (; i < L.length && L[i].trim(); i++) { const x = L[i].match(/^\s*([-*]|\d+[.)])\s+(.*)/); if (x) { if (/\d/.test(x[1]) !== num && !/^\s/.test(L[i])) break; it.push(x[2]) } else it[it.length - 1] += " " + L[i].trim() }
+      out.push(el(num ? "ol" : "ul", {start: num && from > 1 ? from : null}, it.map(x => el("li", {}, inline(x)))));
+    } else if (!l.trim() || /^\s*<br\s*\/?>\s*$/i.test(l) || /^\s*([-*_])\1{2,}\s*$/.test(l)) i++;
+    else { const b = []; for (; i < L.length && L[i].trim() && !/^\s*(```|~~~|#{1,6}\s|>|\||[-*]\s|\d+[.)]\s)/.test(L[i]); i++) b.push(L[i]); if (!b.length) b.push(L[i++]);
+      const p = el("p"); b.forEach((x, n) => p.append(...(n ? [el("br")] : []), ...inline(x))); out.push(p) }
+  }
+  return out;
+}
+const KIND = {Edit: "e", Write: "e", MultiEdit: "e", NotebookEdit: "e", Bash: "c", Read: "r", Grep: "s", Glob: "s", WebSearch: "w", WebFetch: "w", Agent: "a", Task: "a"};
+const SAY = {e: [T("עריכת קובץ אחד"), T("עריכת # קבצים")], c: [T("פקודה אחת"), T("# פקודות")], r: [T("קריאת קובץ אחד"), T("קריאת # קבצים")], s: [T("חיפוש אחד בקבצים"), T("# חיפושים בקבצים")], w: [T("פנייה אחת לאינטרנט"), T("# פניות לאינטרנט")], a: [T("סוכן משנה אחד"), T("# סוכני משנה")], o: [T("פעולה אחת נוספת"), T("# פעולות נוספות")]};
+function did(tools) {
+  const n = {}; for (const t of tools) { const k = KIND[t.name] || "o"; (n[k] ||= new Set()).add("er".includes(k) ? t.what : {}) }
+  const text = Object.entries(n).map(([k, v]) => v.size === 1 ? SAY[k][0] : SAY[k][1].replace("#", v.size)).join(", ");
+  return el("details", {class: "did"}, el("summary", {text}), el("ul", {}, tools.slice(-60).map(t => el("li", {}, el("b", {text: t.name + " "}), el("bdi", {text: t.what})))));
+}
+function node(i) {
+  if (i.k === "me") return flow(el("div", {class: "me", text: i.text.replace(/(^|\n)(\[(?:תמונה|\d+ תמונות)\])$/, (_, a, b) => a + T(b))}));
+  if (i.k === "it") return el("div", {class: "it"}, rich(i.text));
+  if (i.k === "did") return did(i.tools);
+  return el("div", {class: "note", text: T(i.text)});
+}
+function onChat(d) {
+  const c = $("chat"), low = c.scrollHeight - c.scrollTop - c.clientHeight < 90, first = !shown.length, was = c.scrollHeight, M = $("msgs");
+  M.querySelectorAll(".sending").forEach(e => e.remove());
+  const sig = d.items.map(i => JSON.stringify(i)), ids = d.items.map(i => i.id);
+  const cut = shown.length ? shown.findIndex(x => x.id === ids[0]) : -1;
+  if (cut > 0) { for (let i = 0; i < cut; i++) M.firstChild.remove(); shown.splice(0, cut) }
+  else if (cut < 0) { M.replaceChildren(); shown = [] }
+  d.items.forEach((i, n) => {
+    if (shown[n]?.sig === sig[n]) return;
+    const e = node(i), old = M.children[n];
+    if (old) { if (old.open) e.open = true; old.replaceWith(e) } else M.append(e);
+    shown[n] = {id: i.id, sig: sig[n]};
+  });
+  while (M.children.length > d.items.length) M.lastChild.remove();
+  shown.length = d.items.length;
+  info = d; $("older").hidden = !d.more || count >= 600;
+  drawAsk(d.ask); chips();
+  if (first && older) { c.scrollTop = c.scrollHeight - older; older = 0 } else if (low || first) c.scrollTop = c.scrollHeight;
+}
+let older = 0;
+$("older").addEventListener("click", () => { older = $("chat").scrollHeight - $("chat").scrollTop; count = Math.min(600, count * 3); shown = []; watch() });
+const HEB = [[/^Yes$/, T("אישור")], [/^No$/, T("דחייה")], [/^Yes, and (don't ask again|always allow)/, T("אישור תמיד לפעולה הזו")], [/^Yes, and switch to auto mode/, T("אישור, ומעבר למצב אוטומטי")],
+  [/^Submit answers$/, T("שליחת התשובות")], [/^Cancel$/, T("ביטול")], [/^Type something else$/, T("תשובה אחרת, בטרמינל")]];
+function drawAsk(q) {
+  if ((q?.fp || null) === askFp) return;
+  askFp = q?.fp || null;
+  if (!q) return $("ask").replaceChildren();
+  const perm = /Do you want to|Would you like to/.test(q.title), box = el("div", {class: "ask"});
+  const go = extra => async () => {
+    box.querySelectorAll("button").forEach(b => b.disabled = true);
+    try { await act("answer", {key: cur.key, fp: q.fp, ...extra}) } catch { askFp = null; drawAsk(null); watch() }
+  };
+  if (perm) box.append(el("strong", {text: T("לאשר את הפעולה הזו?")}));
+  const say = perm ? q.title.split("\n").filter(l => !/^(Do you want to|Would you like to) (proceed|continue)\?$/.test(l.trim())).join("\n") : q.title;
+  if (say) box.append(flow(el("p", {text: say})));
+  if (q.code) box.append(el("code", {text: q.code}));
+  if (q.cut) box.append(el("p", {text: T("השאלה ארוכה ולא נכנסת כולה. כדאי לראות אותה בטרמינל לפני שעונים.")}));
+  box.append(el("div", {class: "opts"}, q.options.slice(0, 9).map((o, n) => {
+    const h = HEB.find(([r]) => r.test(o.label)), other = /^Type something else$/.test(o.label);
+    return el("button", {class: n || q.multi ? "no" : "go", "aria-pressed": o.checked == null ? null : String(o.checked), onclick: other ? () => view(true) : go({n: o.n})},
+      (o.checked ? "✓ " : "") + (h ? h[1] : o.label), h && !/^(Yes|No|Cancel|Submit answers|Type something else)$/.test(o.label) ? el("small", {text: o.label}) : null, o.more ? el("small", {text: o.more}) : null);
+  })));
+  box.append(el("div", {class: "more"}, q.multi ? el("button", {class: "go", onclick: go({nav: "next"}), text: T("המשך")}) : null,
+    q.options.length ? null : el("button", {class: "go", onclick: () => view(true), text: T("פתיחה בטרמינל")})));
+  $("ask").replaceChildren(box);
+}
+/* ---- code review ---- */
+const SCOPE = {uncommitted: T("שינויים שעוד לא נשמרו ב-git"), last: T("השמירה האחרונה (commit)"), branch: T("כל מה שנוסף בענף")}, SEV = {high: T("חמור"), medium: T("בינוני"), low: T("קל")};
+let revSig = "";
+function drawReview(r) {
+  const sig = JSON.stringify([cur, r]); if (sig === revSig) return; revSig = sig;
+  const R = $("review"), at = {...cur}, c = $("chat"), low = c.scrollHeight - c.scrollTop - c.clientHeight < 90;
+  if (!r) return R.replaceChildren();
+  const close = text => el("button", {class: "no", text, onclick: () => quiet(act("review_close", {key: at.key}, at.host))}), b = el("div", {class: "rev"});
+  if (r.state === "run") b.append(el("strong", {text: T("Codex בודק את הקוד")}), el("p", {text: T(`${SCOPE[r.scope]}. זה יכול לקחת כמה דקות, ואפשר להמשיך לעבוד.`)}), el("div", {class: "acts"}, close(T("עצירה"))));
+  else if (r.state === "err") b.append(el("strong", {text: T("הבדיקה של Codex לא הושלמה")}), el("p", {text: T(r.err)}), el("div", {class: "acts"}, close(T("סגירה"))));
+  else {
+    const F = r.findings, picks = [];
+    b.append(el("strong", {text: F.length ? F.length === 1 ? T("Codex מצא בעיה אחת") : T(`Codex מצא ${F.length} בעיות`) : T("Codex לא מצא בעיות")}), flow(el("p", {text: r.summary})));
+    for (const f of F) {
+      const i = el("input", {type: "checkbox", checked: f.severity !== "low"}); picks.push([i, f]);
+      b.append(el("label", {class: "find"}, i, el("div", {}, el("b", {}, el("span", {class: "sev " + f.severity, text: SEV[f.severity]}), " " + f.title), flow(el("p", {text: f.detail})), el("code", {text: `${f.file}:${f.line}`}))));
+    }
+    const left = [r.held?.length ? T(`לא נשלחו קבצים שנראים כמו סודות: ${r.held.join(", ")}.`) : "", r.hidden ? (r.hidden === 1 ? T("הוסתרה שורה אחת שנראית כמו סוד.") : T(`הוסתרו ${r.hidden} שורות שנראות כמו סודות.`)) : ""].filter(Boolean).join(" ");
+    if (left) b.append(el("p", {class: "n", text: left}));
+    b.append(el("div", {class: "acts"}, F.length ? el("button", {class: "go", text: T("שליחה ל-Claude לתיקון"), onclick: async e => {
+      const on = picks.filter(([i]) => i.checked).map(([, f]) => f); if (!on.length) return toast(T("לא נבחרה אף בעיה."));
+      const btn = e.currentTarget; btn.disabled = true;
+      const t = T(`Code Review של Codex על ${r.dir} (${SCOPE[r.scope]}). תבדוק כל ממצא מול הקוד לפני שאתה מתקן. מה שנכון - תתקן, ומה שלא נכון - תסביר בקצרה למה.\n\n`) + on.map((f, n) => `${n + 1}. [${SEV[f.severity]}] ${f.file}:${f.line} - ${f.title}\n${f.detail}`).join("\n\n");
+      try { await act("send", {key: at.key, text: t}, at.host); await act("review_close", {key: at.key}, at.host) } catch { btn.disabled = false }
+    }}) : null, close(T("סגירה"))));
+  }
+  R.replaceChildren(b); if (low) c.scrollTop = c.scrollHeight;
+}
+$("rev").addEventListener("click", async () => {
+  const at = {...cur}; let r; $("rev").disabled = true;
+  try { r = await act("review_scopes", {key: at.key}, at.host) } catch { return } finally { $("rev").disabled = false }
+  if (!r.scopes.length) return toast(T("אין שינויים לבדוק בפרויקט הזה."));
+  const sel = el("select", {}, r.scopes.map(s => el("option", {value: s.id, text: `${SCOPE[s.id]} (${s.files === 1 ? T("קובץ אחד") : s.files + T(" קבצים")})`})));
+  if (await box(T("Code Review של Codex"), null, T("התחלה"), [{label: T("מה לבדוק"), el: sel}], [el("p", {}, T("תיקייה: "), el("bdi", {dir: "ltr", text: r.dir}), r.branch ? [el("br"), T("ענף: "), el("bdi", {dir: "ltr", text: r.branch})] : null),
+    el("p", {text: T("השינויים נשלחים ל-OpenAI דרך חשבון ה-ChatGPT שמחובר ל-Codex, והבדיקה משתמשת במכסה שלו.")})])) quiet(act("review_start", {key: at.key, scope: sel.value, lang: LANG}, at.host));
+});
+/* ---- a task split between helpers ---- */
+let splitSig = "";
+const WHO = {claude: "Claude", codex: "Codex"}, STEP = {wait: T("ממתין"), run: T("עובד"), done: T("הסתיים"), err: T("נכשל")};
+function drawSplit(r) {
+  const sig = JSON.stringify([cur, r]); if (sig === splitSig) return; splitSig = sig;
+  const S = $("split"), at = {...cur}, c = $("chat"), low = c.scrollHeight - c.scrollTop - c.clientHeight < 90;
+  if (!r) return S.replaceChildren();
+  const go = (m, a = {}) => act(m, {key: at.key, ...a}, at.host), b = el("div", {class: "rev"}), close = text => el("button", {class: "no", text, onclick: () => quiet(go("split_close"))});
+  const head = (t, p) => b.append(el("strong", {text: t}), p ? flow(el("p", {text: p})) : "");
+  const parts = pick => el("ol", {class: "parts"}, r.parts.map(p => {
+    const needs = p.needs.map(n => r.parts.find(x => x.id === n)?.title).filter(Boolean);
+    return el("li", {}, el("div", {class: "part"}, el("div", {}, el("b", {text: p.title}), el("small", {text: p.err ? T(p.err) : needs.length ? T(`אחרי: ${needs.join(", ")}`) : p.files ? T("קורא את קובצי הפרויקט") : T("עובד במקביל לאחרים")})),
+      pick ? pick(p) : [el("span", {class: "sev", text: WHO[p.who]}), el("span", {class: "step " + p.state, text: STEP[p.state]})],
+      p.state === "done" ? el("button", {class: "chip", text: T("תוצאה"), onclick: async () => { try { const x = await go("split_part", {id: p.id}); box(p.title, null, null, [], [el("div", {class: "it long"}, rich(x.text))]) } catch {} }}) : null),
+      pick ? el("details", {}, el("summary", {text: T("מה הוא יקבל")}), flow(el("p", {text: p.prompt}))) : null);
+  }));
+  if (r.state === "plan") { head(T("בודקים איך לפצל את המשימה"), r.task.slice(0, 300)); b.append(el("div", {class: "acts"}, close(T("עצירה")))) }
+  else if (r.state === "err") { head(T("המשימה המפוצלת לא הושלמה"), T(r.err)); if (r.parts.length) b.append(parts()); b.append(el("div", {class: "acts"}, close(T("סגירה")))) }
+  else if (r.state === "ready" && !r.parts.length) {
+    head(T("אין טעם לפצל את המשימה הזו"), r.why);
+    b.append(el("div", {class: "acts"}, el("button", {class: "go", text: T("שליחה רגילה לסשן"), onclick: async e => { const x = e.currentTarget; x.disabled = true; try { await go("send", {text: r.task}); await go("split_close") } catch { x.disabled = false } }}), close(T("סגירה"))));
+  } else if (r.state === "ready") {
+    const who = {};
+    head(T(`החלוקה המוצעת: ${r.parts.length} חלקים`), r.why);
+    b.append(parts(p => { const s = el("select", {class: "lang", "aria-label": T("מי עושה")}, r.have.map(w => el("option", {value: w, text: WHO[w]}))); s.value = p.who; s.addEventListener("change", () => who[p.id] = s.value); return s }),
+      el("p", {class: "n", text: T("העוזרים רק קוראים ומציעים, ולא משנים קבצים. Codex מקבל טקסט בלבד, והוא נשלח ל-OpenAI. כל חלק משתמש במכסה.")}),
+      el("div", {class: "acts"}, el("button", {class: "go", text: T("התחלה"), onclick: e => { e.currentTarget.disabled = true; quiet(go("split_go", {who})) }}), close(T("ביטול"))));
+  } else if (r.state !== "done") { head(r.state === "merge" ? T("מאחדים את התוצאות") : T("העוזרים עובדים"), T("אפשר להמשיך לעבוד בינתיים.")); b.append(parts(), el("div", {class: "acts"}, close(T("עצירה")))) }
+  else {
+    head(T("התוצאה המאוחדת")); b.append(el("div", {class: "it"}, rich(r.answer)));
+    if (r.disagree.length) b.append(el("div", {class: "dis"}, el("b", {text: T("כאן העוזרים לא הסכימו")}), el("ul", {}, r.disagree.map(x => flow(el("li", {}, inline(x)))))));
+    b.append(el("details", {}, el("summary", {text: T("החלקים")}), parts()), el("div", {class: "acts"}, el("button", {class: "go", text: T("שליחה לסשן לביצוע"), onclick: async e => {
+      const x = e.currentTarget; x.disabled = true;
+      const t = T(`כמה עוזרים עבדו על המשימה הזו וזו התוצאה המאוחדת. תבדוק אותה מול הקוד ותבצע. שינוי במסד נתונים חי - רק אחרי אישור שלי.\n\nהמשימה:\n${r.task}\n\nהתוצאה:\n${r.answer}`) + (r.disagree.length ? "\n\n" + T("כאן העוזרים לא הסכימו") + ":\n- " + r.disagree.join("\n- ") : "");
+      try { await go("send", {text: t}); await go("split_close") } catch { x.disabled = false }
+    }}), close(T("סגירה"))));
+  }
+  S.replaceChildren(b); if (low) c.scrollTop = c.scrollHeight;
+}
+$("doSplit").addEventListener("click", async () => {
+  const t = $("tx").value.trim(); if (!t) { toast("כתבו קודם את המשימה, ואז לחצו על פיצול."); return $("tx").focus() }
+  $("doSplit").disabled = true;
+  try { await act("split_start", {key: cur.key, task: t, lang: LANG, auto: store.get("autoSplit", false)}); $("tx").value = "" } catch {} finally { $("doSplit").disabled = false }
+});
+const MODELS = ["Opus 5.6", "Opus 5.5", "Opus 5", "Opus 4.8", "Opus 4.7", "Opus 4.6", "Sonnet 5.6", "Sonnet 5.5", "Haiku 5.5", "Fable 5.2", "Fable 5.1"];
+const MODES = [["manual", T("אישור לפני פעולות")], ["acceptEdits", T("עריכה בלי אישור")], ["auto", T("אוטומטי")], ["plan", T("תכנון בלבד")]];
+let busyChip = null;
+function fill(sel, opts, val, none) {
+  const sig = JSON.stringify([opts, val]); if (sel.dataset.sig === sig || document.activeElement === sel && !busyChip) return;
+  sel.dataset.sig = sig;
+  if (!opts.some(o => o[0] === val)) opts = [[val || "", val ? none + val : none], ...opts];
+  sel.replaceChildren(...opts.map(([v, t]) => el("option", {value: v, text: t}))); sel.value = val || "";
+}
+function chips() {
+  if (busyChip) return;
+  const s = session(), can = s && kind(s) === "idle";
+  fill($("model"), MODELS.map(m => [m, m]), info.model, info.model ? "" : T("מודל"));
+  fill($("mode"), MODES, info.mode === "bypass" ? "bypass" : info.mode, info.mode === "bypass" ? T("ללא אישורים: ") : T("הרשאות"));
+  $("model").disabled = !can; $("mode").disabled = !s || kind(s) === "wait";
+  $("model").title = can ? "" : T("אפשר להחליף מודל כשהסשן פנוי");
+}
+for (const [id, m, key] of [["model", "model", "label"], ["mode", "mode", "mode"]]) $(id).addEventListener("change", async e => {
+  const v = e.target.value; busyChip = id; e.target.disabled = true;
+  try { await act(m, {key: cur.key, [key]: v}); info[id] = v } catch {} finally { busyChip = null; e.target.dataset.sig = ""; e.target.blur(); chips(); watch() }
+});
+async function send() {
+  const t = $("tx").value.trim(); if (!t || $("send").disabled) return;
+  const at = {...cur}, e = el("div", {class: "me sending", text: t});
+  $("tx").value = ""; $("send").disabled = true; $("msgs").append(e); $("chat").scrollTop = $("chat").scrollHeight;
+  try { await act("send", {key: at.key, text: t}, at.host) }
+  catch { e.remove(); if (cur.key === at.key && cur.host === at.host) $("tx").value = t + ($("tx").value ? "\n" + $("tx").value : ""); else drafts.set(at.host + "/" + at.key, t) }
+  finally { $("send").disabled = false }
+}
+$("f").addEventListener("submit", e => { e.preventDefault(); send() });
+$("tx").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } });
+$("stop").addEventListener("click", () => quiet(act("stop", {key: cur.key})));
+async function attach(files) {
+  for (const f of files) {
+    if (f.size > 10 << 20) { toast(T("הקובץ גדול מדי. אפשר לצרף עד 10MB.")); continue }
+    toast(T("מעלים את ") + f.name);
+    const url = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(f) });
+    const at = cur.host + "/" + cur.key;
+    try { const r = await act("upload", {name: f.name || "image.png", data: url.slice(url.indexOf(",") + 1)});
+      if (at === cur.host + "/" + cur.key) $("tx").value += ($("tx").value && !/\s$/.test($("tx").value) ? " " : "") + r.path + " "; toast(T("הקובץ צורף")) } catch {}
+  }
+  $("tx").focus();
+}
+$("attach").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", e => { attach([...e.target.files]); e.target.value = "" });
+$("tx").addEventListener("paste", e => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); attach(f) } });
+for (const t of ["dragover", "dragleave", "drop"]) $("box").addEventListener(t, e => { e.preventDefault(); $("box").classList.toggle("drop", t === "dragover"); if (t === "drop") attach([...e.dataTransfer.files]) });
+
+/* ---- terminal ---- */
+const C16 = ["#33483f", "#f08a7b", "#7fd1b3", "#f3bd58", "#86b8f0", "#d3a3e6", "#7fd3dc", "#d6e6df", "#7c948a", "#ffab9e", "#a3e6cd", "#ffd685", "#aed0fa", "#e5c3f2", "#a8e6ec", "#ffffff"];
+function c256(n) {
+  if (n < 16) return C16[n]; if (n > 231) { const g = 8 + (n - 232) * 10; return `rgb(${g},${g},${g})` }
+  n -= 16; const f = x => x ? 55 + x * 40 : 0; return `rgb(${f(n / 36 | 0)},${f((n / 6 | 0) % 6)},${f(n % 6)})`;
+}
+let st = {};
+function sgr(p) {
+  p = p.split(/[;:]/).map(Number);
+  for (let i = 0; i < p.length; i++) {
+    const n = p[i];
+    if (!n) st = {}; else if (n === 1) st.b = 1; else if (n === 2) st.d = 1; else if (n === 3) st.i = 1; else if (n === 4) st.u = 1; else if (n === 7) st.r = 1; else if (n === 9) st.s = 1;
+    else if (n === 22) st.b = st.d = 0; else if (n === 23) st.i = 0; else if (n === 24) st.u = 0; else if (n === 27) st.r = 0; else if (n === 29) st.s = 0;
+    else if (n >= 30 && n < 38) st.f = C16[n - 30]; else if (n >= 90 && n < 98) st.f = C16[n - 82]; else if (n === 39) st.f = null;
+    else if (n >= 40 && n < 48) st.g = C16[n - 40]; else if (n >= 100 && n < 108) st.g = C16[n - 92]; else if (n === 49) st.g = null;
+    else if (n === 38 || n === 48) { const k = n === 38 ? "f" : "g"; if (p[i + 1] === 5) { st[k] = c256(p[i + 2]); i += 2 } else if (p[i + 1] === 2) { st[k] = `rgb(${p[i + 2]},${p[i + 3]},${p[i + 4]})`; i += 4 } }
+  }
+}
+const BOX = /[─-╿]/, HE = /[֐-׿]/g, LA = /[A-Za-z]/g;
+/* A terminal has no notion of a line's direction. A line that is mostly Hebrew, or starts with it, reads from
+   the right; code and English from the left. Table cells are kept apart, each with its own direction and width. */
+function paint(l, after, at) {
+  const d = el("div"), bare = l.replace(/\x1b(\[[\d;:?]*[A-Za-z]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])/g, "");
+  const he = (bare.match(HE) || []).length, la = (bare.match(LA) || []).length, table = BOX.test(bare);
+  if (he && !table && (after || he >= la || /^[^A-Za-z֐-׿]*[֐-׿]/.test(bare))) d.dir = "rtl";
+  let cell = null, n = 0;
+  const end = () => { if (cell) { cell.style.width = n + "ch"; cell = null } };
+  let col = 0;
+  if (at != null && bare.length <= at) l += " ".repeat(at + 1 - bare.length);
+  l.split(/\x1b\[([\d;:]*)m/).forEach((t, i) => {
+    if (i % 2) return sgr(t);
+    t = t.replace(/\x1b(\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_]|\[[\d;?]*[A-Za-z])/g, ""); if (!t) return;
+    for (const part of table && he ? t.split(/([─-╿]+)/) : [t]) {
+      if (!part) continue;
+      const s = el("span"), here = at == null ? -1 : at - col, f = st.r ? st.g || "#10201b" : st.f, g = st.r ? st.f || "#d6e6df" : st.g;
+      if (f) s.style.color = f; if (g) s.style.backgroundColor = g; if (st.b) s.style.fontWeight = "700"; if (st.d) s.style.opacity = ".6"; if (st.i) s.style.fontStyle = "italic";
+      if (st.u || st.s) s.style.textDecoration = st.u ? "underline" : "line-through";
+      if (here >= 0 && here < part.length) s.append(part.slice(0, here), el("span", {class: "cur", text: part[here]}), part.slice(here + 1)); else s.textContent = part;
+      col += part.length;
+      if (!(table && he)) { d.append(s); continue }
+      if (BOX.test(part)) { end(); d.append(s) }
+      else { if (!cell) { cell = el("bdi", {class: "cell"}); n = 0; d.append(cell) } n += part.length; cell.append(s) }
+    }
+  });
+  end();
+  return d;
+}
+let rows = [];
+function fit(cols) {          // the whole width of the terminal in view, down to a readable size
+  const p = $("pre"), w = p.clientWidth - 52; if (w <= 0) return;
+  p.style.fontSize = Math.max(10.5, Math.min(15, w / cols / .605)) + "px"; p.style.setProperty("--vis", w + "px");
+}
+let cols = 120;
+addEventListener("resize", () => fit(cols));
+function onScreen(d) {
+  const p = $("pre"), low = p.scrollHeight - p.scrollTop - p.clientHeight < 60, L = d.text.split("\n"), first = !rows.length; st = {};
+  cols = d.width; fit(cols);
+  while (d.cur && L.length <= d.cur[0]) L.push("");
+  let rtl = false;
+  L.forEach((l, n) => {
+    const at = d.cur && d.cur[0] === n ? d.cur[1] : null, k = JSON.stringify([st, rtl, at]) + l;
+    if (rows[n] === k) for (const m of l.matchAll(/\x1b\[([\d;:]*)m/g)) sgr(m[1]);
+    else { const e = paint(l, rtl, at); p.children[n] ? p.children[n].replaceWith(e) : p.append(e); rows[n] = k }
+    rtl = p.children[n].dir === "rtl";
+  });
+  while (p.children.length > L.length) p.lastChild.remove(); rows.length = L.length;
+  if (low || first) p.scrollTop = p.scrollHeight;
+}
+let queue = [], flying = false;
+async function flush() {
+  if (flying) return; flying = true;
+  while (queue.length) {
+    const at = queue[0].at, now = [queue.shift()];
+    while (!now[0].paste && queue.length && queue[0].at === at && !queue[0].paste) now.push(queue.shift());
+    const [h, k] = at.split("\n");
+    try { now[0].paste ? await act("paste", {key: k, text: now[0].paste}, h) : await act("keys", {key: k, keys: now.map(({at, ...x}) => x)}, h) } catch { queue = [] }
+  }
+  flying = false;
+}
+function key(x) {
+  if (!cur.key) return; const at = cur.host + "\n" + cur.key, last = queue[queue.length - 1];
+  if (x.text && last?.text && last.at === at) last.text += x.text; else queue.push({...x, at});
+  flush();
+}
+const MAP = {Escape: "Escape", Tab: "Tab", Enter: "Enter", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Backspace: "BSpace", Delete: "DC", Home: "Home", End: "End", PageUp: "PPage", PageDown: "NPage"};
+$("pre").addEventListener("keydown", e => {
+  if (e.isComposing || e.metaKey || e.altKey && !e.ctrlKey) return;
+  const letter = /^Key([A-Y])$/.exec(e.code)?.[1].toLowerCase();
+  if (e.ctrlKey && !e.altKey) { if (letter === "v" || !letter || e.shiftKey || letter === "c" && String(getSelection())) return; key({key: "C-" + letter}) }
+  else if (e.key === "Tab" && e.shiftKey) key({key: "BTab"}); else if (MAP[e.key]) key({key: MAP[e.key]}); else if (e.key.length === 1) key({text: e.key}); else return;
+  e.preventDefault();
+});
+$("pre").addEventListener("paste", e => { e.preventDefault(); const t = e.clipboardData.getData("text/plain"); if (t && cur.key) { queue.push({paste: t, at: cur.host + "\n" + cur.key}); flush() } });
+$("keys").prepend(...[["Esc", "Escape"], ["Tab", "Tab"], ["Shift+Tab", "BTab"], ["Ctrl+C", "C-c"], ["↑", "Up"], ["↓", "Down"], ["Enter", "Enter"]].map(([t, k]) => el("button", {text: t, onclick: () => { key({key: k}); $("pre").focus({preventScroll: true}) }})));
+function view(t) { B.classList.toggle("t", t); $("vt").setAttribute("aria-pressed", t); $("vc").setAttribute("aria-pressed", !t); store.set("term", t); rows = []; $("pre").replaceChildren(); watch(); if (t) $("pre").focus() }
+$("vt").addEventListener("click", () => view(true)); $("vc").addEventListener("click", () => view(false));
+
+/* ---- dialogs ---- */
+function box(title, text, yes, fields = [], extra = []) {
+  return new Promise(done => {
+    const d = $("dlg"), f = el("form", {method: "dialog"}, el("h2", {text: title}), text && el("p", {text}), fields.map(x => el("label", {}, el("span", {text: x.label}), x.el)), extra,
+      el("div", {class: "end"}, yes && el("button", {class: "go", value: "yes", text: yes}), el("button", {class: "no", value: "", text: T("ביטול"), formnovalidate: true})));
+    d.replaceChildren(f); d.returnValue = ""; d.onclose = () => done(d.returnValue === "yes"); d.showModal();
+  });
+}
+$("new").addEventListener("click", async () => {
+  let r; const h = cur.host; try { r = await act("folders", {}) } catch { return }
+  const kindSel = el("select", {}, [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok Build"]].map(([v, t]) => el("option", {value: v, text: t})));
+  const name = el("input", {type: "text", required: true, pattern: "[A-Za-z0-9][A-Za-z0-9_\\-]{0,40}", dir: "ltr", title: T("אותיות באנגלית, ספרות ומקף")}),
+    dir = el("select", {dir: "ltr"}, r.folders.map(f => el("option", {value: f, text: f.replace(/^\/(home|Users)\/[^/]+/, "~")})));
+  const old = r.closed.length ? [el("p", {text: T("או פתיחה מחדש של שיחה שנסגרה:")}), ...r.closed.slice(0, 6).map(c => el("div", {class: "row"}, el("div", {}, c.name, el("small", {text: T("נסגרה ") + ago(c.at * 1000)})),
+    el("button", {type: "button", class: "sm", text: T("פתיחה"), onclick: async () => { $("dlg").close(); try { await act("reopen", {sid: c.sid}, h); toast(T("השיחה נפתחת. זה לוקח כמה שניות.")) } catch {} }})))] : [];
+  if (await box(T("סשן חדש"), null, T("פתיחה"), [{label: T("עם מי"), el: kindSel}, {label: T("שם באנגלית"), el: name}, {label: T("תיקייה"), el: dir}], old)) try { await act("new", {name: name.value, cwd: dir.value, kind: kindSel.value}, h); toast(T("הסשן נפתח. זה לוקח כמה שניות.")) } catch {}
+});
+
+/* ---- settings ---- */
+const row = (title, small, ...rest) => el("div", {class: "row"}, el("div", {}, title, small != null && small !== "" && el("small", {class: small === T("פעיל עכשיו") ? "now" : null, text: small})), ...rest);
+const sw = (label, on, fn) => el("button", {class: "sw", role: "switch", "aria-checked": String(on), "aria-label": label, onclick: async e => { const b = e.currentTarget, v = b.getAttribute("aria-checked") !== "true"; b.disabled = true; try { if (await fn(v) !== false) b.setAttribute("aria-checked", String(v)) } catch {} b.disabled = false }});
+let setNo = 0;
+async function settings() {
+  if (page !== "set") return; const no = ++setNo, h = host(), s = session(), S = $("set"), comp = el("div"), soft = el("div", {}, el("h2", {text: T("עדכוני תוכנה")}), el("p", {class: "n", text: T("בודקים גרסאות...")}));
+  drawSoftware(soft, no);
+  comp.append(el("h2", {text: T("מחשבים מורשים")}), el("p", {class: "n", text: T("רק מחשב שנמצא ברשימה ונרשם עם קוד יכול להיכנס.")}));
+  const own = s ? el("div", {}, el("h2", {text: T("הסשן הזה: ") + nameOf(s)}),
+    row(T("שם"), T("השם מוצג רק באתר הזה"), el("button", {class: "sm", text: T("שינוי שם"), onclick: async () => {
+      const i = el("input", {type: "text", maxlength: 40, value: nameOf(s)}); if (await box(T("שינוי שם"), T("אם משאירים ריק, חוזר השם המקורי."), T("שמירה"), [{label: T("שם"), el: i}])) try { await act("label", {key: s.key, label: i.value}); setTimeout(settings, 100) } catch {} }})),
+    s.protected ? row(T("סגירה והפעלה מחדש"), T("הסשן הזה מוגן, ולא סוגרים אותו מכאן")) : [
+      row(T("הפעלה מחדש"), T("השיחה ממשיכה מאותה נקודה"), el("button", {class: "sm", text: T("הפעלה מחדש"), onclick: async () => { if (await box(T(`להפעיל מחדש את ${nameOf(s)}?`), T("השיחה ממשיכה מאותה נקודה. משימות רקע של הסשן ייעצרו."), T("הפעלה מחדש"))) try { await act("restart", {key: s.key}); toast(T("הסשן מופעל מחדש. זה לוקח כמה שניות.")) } catch {} }})),
+      row(T("סגירה"), T("השיחה נשמרת ואפשר לפתוח אותה שוב"), el("button", {class: "sm", text: T("סגירת הסשן"), onclick: async () => { if (await box(T(`לסגור את ${nameOf(s)}?`), T("השיחה נשמרת. אפשר לפתוח אותה שוב דרך \"סשן חדש\"."), T("סגירה"))) try { await act("close", {key: s.key}); cur.key = null; B.classList.remove("g"); clear(); toast(T("הסשן נסגר")) } catch {} }}))]) : null;
+  const say = (label, k) => row(label, null, sw(label, store.get(k, false) && "Notification" in window && Notification.permission === "granted", async v => {
+    if (v && (!("Notification" in window) || await Notification.requestPermission() !== "granted")) { toast(T("הדפדפן לא מרשה התראות מהאתר הזה.")); return false } store.set(k, v) }));
+  S.replaceChildren(...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
+    soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
+  quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המחשב הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
+    c.seen && !c.this && el("button", {class: "sm", text: T("הסרת גישה"), onclick: async () => { if (await box(T(`להסיר את הגישה של ${c.name}?`), T("כדי לחזור הוא יצטרך קוד חדש מהשרת."), T("הסרה"))) try { await act("forget", {id: c.id}); settings() } catch {} }})))) }));
+}
+async function drawSoftware(S, no) {
+  let r; try { r = await ask("software", {}) } catch (e) { if (no === setNo) S.lastChild.textContent = T(e.message); return }
+  if (no !== setNo) return;
+  S.replaceChildren(el("h2", {text: T("עדכוני תוכנה")}), el("p", {class: "n", text: T("עדכון לא עוצר סשנים פתוחים. כל סשן עובר לגרסה החדשה כשמפעילים אותו מחדש.")}), ...r.hosts.flatMap(h => !h.up ? [row(T(h.label), T("אין כרגע חיבור למחשב הזה"))] : h.tools.map(t =>
+    row(`${{claude: "Claude Code", codex: "Codex", grok: "Grok Build"}[t.tool]} · ${T(h.label)}`, t.new ? T(`גרסה ${t.v}, יש גרסה חדשה ${t.new}`) + (t.can ? "" : ". " + T("העדכון דורש הרשאת מנהל במחשב הזה.")) : T(`גרסה ${t.v}, מעודכן`),
+      t.new && t.can && el("button", {class: "sm", text: T("עדכון"), onclick: async e => { const b = e.currentTarget; b.disabled = true; b.textContent = T("מעדכן..."); try { const x = await act("update", {tool: t.tool}, h.id); toast(T(`עודכן לגרסה ${x.new}`)) } catch {} settings() }})))), row(BRAND, T(`גרסה ${r.site}`)));
+}
+/* ---- pages that are not one session: settings, connections, agents, chat ---- */
+let page = "set", tick = null;
+const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", talk: "צ'אט"};
+function show(p) {
+  page = p; clearInterval(tick); setNo++; B.classList.add("g"); $("set").replaceChildren(); draw(); watch();
+  ({set: settings, conn: connections, agents, talk})[p]();
+}
+const here = (p, no) => page === p && no === setNo && B.classList.contains("g");
+for (const [id, p] of [["gear", "set"], ["goConn", "conn"], ["goAgents", "agents"], ["goTalk", "talk"]]) $(id).addEventListener("click", () => show(p));
+
+async function agents() {
+  const no = ++setNo, S = $("set"); S.replaceChildren(el("p", {class: "n", text: T("בודקים מה רץ...")}));
+  const load = async () => {
+    if (!here("agents", no)) return clearInterval(tick); if (document.hidden) return;
+    const got = await Promise.all(hosts.map(h => h.up ? ask("agents", {}, h.id).then(r => [h, r], () => [h, []]) : [h, null])); if (!here("agents", no)) return;
+    const helpers = hosts.flatMap(h => h.sessions.flatMap(s => [...(s.split && ["plan", "run", "merge"].includes(s.split.state) ? s.split.parts.filter(p => p.state === "run").map(p => ({title: p.title, who: WHO[p.who], start: p.start * 1000, h, s})) : []),
+      ...(s.review?.state === "run" ? [{title: T("Code Review של Codex"), who: "Codex", start: s.review.at * 1000, h, s}] : [])]));
+    const all = got.flatMap(([h, r]) => (r || []).map(a => ({...a, h, s: h.sessions.find(s => s.key === a.session)}))), on = all.filter(a => a.on), off = all.filter(a => !a.on).slice(0, 30);
+    const busy = hosts.flatMap(h => h.sessions.filter(s => s.status === "busy").map(s => ({h, s})));
+    const jump = x => el("button", {class: "sm", text: T("פתיחה"), onclick: () => { cur.host = x.h.id; open(x.s?.key || x.session) }}), from = x => `${x.s ? nameOf(x.s) : x.session} · ${T(x.h.label)}`;
+    const mins = t => { const m = Math.max(0, Math.round((Date.now() - t) / 60000)); return m < 1 ? T("פחות מדקה") : m === 1 ? T("דקה") : T(`${m} דקות`) };
+    S.replaceChildren(
+      el("div", {}, el("h2", {text: T(`סוכנים שרצים עכשיו: ${on.length + helpers.length}`)}), el("p", {class: "n", text: T("סוכני משנה שהסשנים הפעילו, ועוזרים של פיצול ו-Code Review.")}),
+        ...helpers.map(x => row(x.title, `${x.who} · ${from(x)} · ${mins(x.start)}`, jump(x))),
+        ...on.map(x => row(x.title, [x.model, x.type, from(x), x.start && mins(Date.parse(x.start)), x.doing && T(`עכשיו: ${x.doing}`)].filter(Boolean).join(" · "), jump(x))),
+        on.length + helpers.length ? null : row(T("אין כרגע סוכנים שרצים"), null)),
+      el("div", {}, el("h2", {text: T(`סשנים שעובדים עכשיו: ${busy.length}`)}), ...busy.map(x => row(nameOf(x.s), `${T(x.h.label)} · ${line(x.s)}`, jump(x)))),
+      off.length ? el("div", {}, el("h2", {text: T("הסתיימו בשעה האחרונה")}), ...off.map(x => row(x.title, [x.model, x.type, from(x), ago(x.last * 1000)].filter(Boolean).join(" · ")))) : "",
+      ...got.filter(([, r]) => !r).map(([h]) => el("p", {class: "n", text: `${T(h.label)}: ${T("אין כרגע חיבור למחשב הזה")}`})));
+  };
+  await load(); clearInterval(tick); tick = setInterval(load, 4000);
+}
+
+const PROV = {anthropic: "Anthropic (Claude)", openai: "OpenAI (GPT)", xai: "xAI (Grok)"};
+async function connections() {
+  const no = ++setNo, S = $("set"), top = el("div", {}, el("h2", {text: T("מפתחות API")}), el("p", {class: "n", text: T("השימוש במפתח מחויב אצל הספק בנפרד מהמנוי, ונעשה רק בצ'אט כשבוחרים בו. המפתח נשמר רק בשרת ולא מוצג שוב.")}));
+  const keys = r => { while (top.children.length > 2) top.lastChild.remove(); top.append(...Object.entries(PROV).map(([p, name]) => r[p]
+    ? row(name, T(`מחובר, מפתח שמסתיים ב-${r[p].end}`), el("button", {class: "sm", text: T("הסרה"), onclick: async () => { if (await box(T(`להסיר את המפתח של ${name}?`), T("המפתח יימחק מהשרת. כדי לבטל אותו לגמרי צריך למחוק אותו גם אצל הספק."), T("הסרה"))) try { keys(await act("key_del", {p})) } catch {} }}))
+    : row(name, T("לא מחובר"), el("button", {class: "sm", text: T("הוספת מפתח"), onclick: async () => { const i = el("input", {type: "password", autocomplete: "off", dir: "ltr", required: true}); if (await box(T(`מפתח API של ${name}`), T("המפתח ייבדק מול הספק ואז יישמר."), T("שמירה"), [{label: T("מפתח"), el: i}])) try { const k = i.value; i.value = ""; keys(await act("key_set", {p, key: k})); toast("המפתח נשמר") } catch {} }})))) };
+  const boxes = hosts.map(h => el("div", {}, el("h2", {text: T(h.label)}), el("p", {class: "n", text: h.up ? T("בודקים...") : T("אין כרגע חיבור למחשב הזה")})));
+  S.replaceChildren(el("div", {}, el("h2", {text: T("מחשבים במערכת")}), el("p", {class: "n", text: T("אחרי ההוספה הסשנים של המחשב מופיעים כאן, והשמות וההגדרות משותפים לכל המחשבים.")}),
+    ...hosts.filter(h => h.joined).map(h => row(h.label, h.up ? T("מחובר") : T("אין כרגע חיבור למחשב הזה"), el("button", {class: "sm", text: T("הסרה"), onclick: async () => { if (await box(T(`להסיר את ${h.label}?`), T("הסשנים שלו ימשיכו לרוץ, אבל לא יופיעו כאן."), T("הסרה"))) try { await act("join_del", {id: h.id}); setTimeout(connections, 500) } catch {} }}))),
+    row(T("מחשב חדש"), T("Linux או Mac שמחובר לרשת הפרטית שלך ב-Tailscale"), el("button", {class: "sm", text: T("הוספת מחשב"), onclick: addComputer}))), ...boxes, top); quiet(ask("key_list", {}).then(r => here("conn", no) && keys(r)));
+  hosts.forEach((h, n) => h.up && machine(h, boxes[n], no));
+}
+async function addComputer() {
+  const name = el("input", {type: "text", required: true, maxlength: 30}), enter = el("input", {type: "checkbox"});
+  if (!await box(T("הוספת מחשב"), null, T("המשך"), [{label: T("שם"), el: name}], [el("label", {class: "tick"}, enter, el("span", {text: T("לאפשר למחשב הזה גם להיכנס לאתר")}))])) return;
+  try { const r = await act("join_new", {name: name.value, enter: enter.checked});
+    await box(T("פקודה אחת במחשב החדש"), T("פותחים בו טרמינל ומריצים את הפקודה. היא טובה לפעם אחת, ל-15 דקות. אם Claude Code לא מותקן, היא תתקין גם אותו."), null, [], [el("pre", {class: "cmd", dir: "ltr", text: r.cmd}), el("button", {type: "button", class: "go", text: T("העתקה"), onclick: () => navigator.clipboard.writeText(r.cmd).then(() => toast("הפקודה הועתקה"), () => toast("לא הצלחתי להעתיק. אפשר לסמן את הפקודה ולהעתיק."))})]); connections() } catch {}
+}
+async function machine(h, D, no) {
+  let c; try { c = await ask("conn", {}, h.id) } catch (e) { if (here("conn", no)) D.lastChild.textContent = T(e.message); return }
+  if (!here("conn", no)) return;
+  const again = () => here("conn", no) && machine(h, D, no), btn = (text, fn, cls = "sm") => el("button", {class: cls, text, onclick: async e => { const b = e.currentTarget; b.disabled = true; try { await fn() } catch {} if (b.isConnected) { b.disabled = false; again() } }});
+  const install = tool => btn(T("התקנה"), async () => { if (!await box(T(`להתקין את ${tool === "codex" ? "Codex" : "Grok Build"}?`), T("ההתקנה היא מהאתר הרשמי של הספק, רק למשתמש שלך במחשב הזה."), T("התקנה"))) return; toast("מתקינים. זה יכול לקחת כמה דקות."); await act("install", {tool}, h.id); toast("ההתקנה הסתיימה") });
+  D.replaceChildren(el("h2", {text: T(h.label)}));
+  const cl = el("div"); D.append(cl); cl.append(row("Claude", c.claude ? T("קוראים את החשבונות...") : T("לא מותקן")));
+  D.append(...(c.codex ? [...c.codexAccounts.map(a => row(el("span", {}, "Codex · ", el("bdi", {text: a.email || "ChatGPT"})), a.active ? T("פעיל עכשיו") : T("מחובר"),
+      !a.active && btn(T("שימוש בחשבון הזה"), () => act("codex_use", {id: a.id}, h.id)), btn(T("ניתוק"), async () => { if (await box(T("לנתק את החשבון?"), a.email || "ChatGPT", T("ניתוק"))) await act("logout", {tool: "codex", id: a.id}, h.id) }))),
+      row("Codex", c.codexAccounts.length ? T("אפשר לחבר עוד חשבון") : T("מותקן, לא מחובר"), btn(c.codexAccounts.length ? T("הוספת חשבון") : T("חיבור"), () => device("codex", h)))] : [row("Codex", T("לא מותקן"), install("codex"))]),
+    c.grok ? row("Grok Build", c.grokIn ? T("מחובר") : T("מותקן, לא מחובר"), c.grokIn ? btn(T("ניתוק"), () => act("logout", {tool: "grok"}, h.id)) : btn(T("חיבור"), () => device("grok", h))) : row("Grok Build", T("לא מותקן. נדרש מנוי של Grok או X"), install("grok")));
+  if (!c.claude) return;
+  cl.replaceChildren(row("Claude", T("מותקן. נכנסים לחשבון מתוך Claude Code עצמו, בסשן חדש")));
+}
+async function device(tool, h) {          // the provider's own page does the sign-in; here only its link and code
+  const r = await act("login_start", {tool}, h.id); let open = true;
+  const say = el("p", {text: T("מחכים לאישור...")}), wait = (async () => { while (open) { await new Promise(r => setTimeout(r, 2500)); if (!open) return; const x = await ask("login_state", {tool}, h.id).catch(() => null); if (x && x.state !== "wait") { open = false; $("dlg").close(); toast(x.state === "ok" ? "החשבון חובר" : "החיבור לא הושלם. אפשר לנסות שוב."); return x.state === "ok" } } })();
+  await box(T(`חיבור ${tool === "codex" ? "Codex" : "Grok"}`), T("פותחים את הקישור, נכנסים לחשבון שרוצים לחבר ומזינים שם את הקוד."), null, [], [el("p", {}, el("a", {class: "go link", href: r.url, target: "_blank", rel: "noopener noreferrer", text: T("פתיחת דף החיבור")})), r.code && el("p", {class: "bigcode", dir: "ltr", text: r.code}), say]);
+  if (open) { open = false; quiet(ask("login_cancel", {tool}, h.id)) } await wait;
+}
+let talkId = null;
+async function talk() {
+  const no = ++setNo, S = $("set"); let L; try { L = await ask("chat_list", {}) } catch (e) { return S.replaceChildren(el("p", {text: T(e.message)})) } if (!here("talk", no)) return;
+  const nice = m => { const x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(m); return x ? `${x[1][0].toUpperCase()}${x[1].slice(1)} ${x[2]}${x[3] ? "." + x[3] : ""}` : m };
+  const eng = [...L.subs.claude.map(m => ["claude|" + m, `${nice(m)} · ${T("מנוי")}`]), ["codex|", `Codex · ${T("מנוי")}`], ...Object.entries(L.keys).flatMap(([p, k]) => (k?.models || []).map(m => [p + "|" + m, `${nice(m)} · API`]))];
+  const pick = el("select", {class: "chip", "aria-label": T("מודל")}, eng.map(([v, t]) => el("option", {value: v, text: t}))), saved = store.get("talkWith", eng[0][0]); pick.value = eng.some(e => e[0] === saved) ? saved : eng[0][0]; pick.addEventListener("change", () => quiet(choose("talkWith", pick.value)));
+  const msgs = el("div", {class: "col"}), tx = el("textarea", {"aria-label": T("הודעה"), placeholder: T("כתבו הודעה")}), go = el("button", {class: "go", text: T("שליחה")}), list = el("select", {class: "lang", "aria-label": T("שיחות קודמות")});
+  const fillList = () => { list.replaceChildren(el("option", {value: "", text: T("שיחה חדשה")}), ...L.chats.map(c => el("option", {value: c.id, text: c.title}))); list.value = talkId || "" };
+  const paint = c => { msgs.replaceChildren(...(c?.msgs || []).map(m => m.role === "user" ? flow(el("div", {class: "me", text: m.content})) : el("div", {class: "it"}, rich(m.content), el("small", {class: "by", text: m.by === "codex" ? "Codex" : nice(m.by)}))), c?.busy ? el("div", {class: "note", text: T("חושב...")}) : c?.err ? el("div", {class: "note", text: T(c.err)}) : ""); go.disabled = !!c?.busy; const p = S.parentElement; p.scrollTop = p.scrollHeight };
+  const load = async () => { const id = talkId; let c = id && await ask("chat_open", {id}).catch(() => null); if (!here("talk", no) || id !== talkId) return; paint(c); while (c?.busy) { await new Promise(r => setTimeout(r, 1200)); if (!here("talk", no) || id !== talkId) return; const n = await ask("chat_open", {id}).catch(() => null); if (n && !n.busy) paint(n); c = n || c } };
+  const send = async () => { const t = tx.value.trim(); if (!t || go.disabled) return; go.disabled = true; const [who, model] = pick.value.split("|"); try { const r = await act("chat_send", {id: talkId, text: t, who, model}); tx.value = ""; if (r.id !== talkId) { talkId = r.id; L = await ask("chat_list", {}); fillList() } load() } catch { go.disabled = false } };
+  tx.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } }); go.addEventListener("click", send);
+  list.addEventListener("change", () => { talkId = list.value || null; load() }); fillList();
+  S.replaceChildren(el("div", {class: "talkTop"}, list, el("button", {class: "sm", text: T("מחיקה"), onclick: async () => { if (!talkId || !await box(T("למחוק את השיחה?"), T("אי אפשר לשחזר אותה."), T("מחיקה"))) return; try { await act("chat_del", {id: talkId}); talkId = null; talk() } catch {} }})), msgs,
+    el("div", {class: "box stick"}, tx, el("div", {class: "bar"}, pick, go)));
+  load(); tx.focus();
+}
+
+if (store.get("term", false)) { B.classList.add("t") }
+$("vt").setAttribute("aria-pressed", B.classList.contains("t")); $("vc").setAttribute("aria-pressed", !B.classList.contains("t"));
+door();

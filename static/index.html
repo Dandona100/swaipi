@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="he" dir="rtl" data-lang=""><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Swaipi</title><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script src="/i18n.js"></script><script src="/app.js" defer></script></head><body>
+<section class="door" id="door" hidden><div>
+<p class="brand">Swaipi<small dir="auto">כל מודלי ה-AI המרכזיים במקום אחד</small></p><h1>כניסה לסשנים</h1><p id="doorText"></p>
+<form id="enrol" hidden><input id="code" aria-label="קוד חד-פעמי" autocomplete="off" spellcheck="false" maxlength="14" placeholder="XXXXX-XXXXX"><button class="go">רישום המחשב הזה</button></form>
+<button class="go" id="login" hidden>כניסה</button><p class="err" id="doorErr" role="alert" hidden></p><p id="doorLang"></p></div></section>
+
+<div class="app" id="app" hidden><aside class="side"><p class="brand">Swaipi<small dir="auto">כל מודלי ה-AI המרכזיים במקום אחד</small></p>
+<div class="pc" id="pc" role="group" aria-label="מחשב"></div>
+<nav class="list" id="list" aria-label="סשנים"></nav>
+<div class="foot"><button id="new">סשן חדש</button><button id="goTalk">צ'אט</button><button id="goAgents">סוכנים שרצים</button><button id="goConn">חיבורים</button><button id="gear">הגדרות</button></div></aside>
+<main class="main"><header class="top"><div><h1 id="ttl"></h1><p id="sub"></p></div>
+<div class="view" role="group" aria-label="תצוגה"><button id="vc">שיחה</button><button id="vt">טרמינל</button></div><button class="stop" id="rev" hidden>Code Review</button><button class="stop" id="stop" hidden>עצירה</button></header>
+<div class="line" id="off" role="status" hidden>אין חיבור לאתר. מתחברים מחדש...</div>
+<div class="empty" id="empty" hidden></div>
+<section class="chat" id="chat"><div class="col"><button class="chip older" id="older" hidden>הודעות קודמות</button><div class="col" id="msgs"></div><div id="review"></div><div id="split"></div><div id="ask"></div></div></section>
+<form class="write" id="f"><div class="box" id="box"><textarea id="tx" aria-label="הודעה" placeholder="כתבו הודעה"></textarea><div class="bar">
+<button type="button" class="chip" id="attach">צירוף קובץ</button><input type="file" id="file" hidden><button type="button" class="chip" id="doSplit">פיצול</button>
+<select class="chip" id="model" aria-label="מודל"></select><select class="chip" id="mode" aria-label="הרשאות"></select><button class="go" id="send">שליחה</button></div></div></form>
+<section class="term"><pre id="pre" tabindex="0" aria-label="טרמינל"></pre><div class="keys" id="keys"><span>אפשר להקליד ישר בתוך החלון</span></div></section>
+<section class="set"><div class="col" id="set"></div></section></main></div>
+<dialog class="dlg" id="dlg"></dialog><div class="toast" id="toast" role="status" hidden></div>
+</body></html>
