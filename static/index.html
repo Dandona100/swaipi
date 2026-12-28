@@ -1,6 +1,6 @@
 <!doctype html>
-<html lang="he" dir="rtl" data-lang=""><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Swaipi</title><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script src="/i18n.js"></script><script src="/app.js" defer></script></head><body>
+<html lang="he" dir="rtl" data-lang=""><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Swaipi</title><link rel="icon" href="/icon.svg"><link rel="manifest" href="/app.webmanifest"><link rel="apple-touch-icon" href="/icon-180.png"><meta name="theme-color" content="#eef2ef"><link rel="stylesheet" href="/app.css"><script src="/i18n.js"></script><script src="/app.js" defer></script></head><body>
 <section class="door" id="door" hidden><div>
 <p class="brand">Swaipi<small dir="auto">כל מודלי ה-AI המרכזיים במקום אחד</small></p><h1>כניסה לסשנים</h1><p id="doorText"></p>
 <form id="enrol" hidden><input id="code" aria-label="קוד חד-פעמי" autocomplete="off" spellcheck="false" maxlength="14" placeholder="XXXXX-XXXXX"><button class="go">רישום המחשב הזה</button></form>
@@ -10,7 +10,7 @@
 <div class="pc" id="pc" role="group" aria-label="מחשב"></div>
 <nav class="list" id="list" aria-label="סשנים"></nav>
 <div class="foot"><button id="new">סשן חדש</button><button id="goTalk">צ'אט</button><button id="goAgents">סוכנים שרצים</button><button id="goConn">חיבורים</button><button id="gear">הגדרות</button></div></aside>
-<main class="main"><header class="top"><div><h1 id="ttl"></h1><p id="sub"></p></div>
+<main class="main"><header class="top"><button class="back" id="back" aria-label="חזרה לרשימה">‹</button><div><h1 id="ttl"></h1><p id="sub"></p></div>
 <div class="view" role="group" aria-label="תצוגה"><button id="vc">שיחה</button><button id="vt">טרמינל</button></div><button class="stop" id="rev" hidden>Code Review</button><button class="stop" id="stop" hidden>עצירה</button></header>
 <div class="line" id="off" role="status" hidden>אין חיבור לאתר. מתחברים מחדש...</div>
 <div class="empty" id="empty" hidden></div>

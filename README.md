@@ -13,6 +13,7 @@ There is no central service and nothing to sign up for.
 - **Running agents.** Every subagent on every computer: who started it, which model, for how long.
 - **Plain chat** with a subscription or with your API key, switching models in the middle of a conversation.
 - **Add a computer with one command.** Names and settings are shared by all of them.
+- **An app.** Install it from the browser: its own window and icon, and a layout for phones.
 - Hebrew, English and French, right-to-left included.
 
 | | |

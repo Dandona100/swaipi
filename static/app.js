@@ -155,8 +155,15 @@ function onHosts(h) {
 function notify(h, s, text) {
   if (!("Notification" in window) || Notification.permission !== "granted" || (document.hasFocus() && h.id === cur.host && s.key === cur.key)) return;
   const n = new Notification(nameOf(s), {body: text, tag: h.id + "/" + s.key, icon: "/icon.svg"});
-  n.onclick = () => { window.focus(); cur.host = h.id; open(s.key); n.close() };
+  n.onclick = () => { window.focus(); cur.host = h.id; open(s.key); enter(); n.close() };
 }
+/* On a phone the list and the session are two screens; "in" shows the second one. */
+$("back").addEventListener("click", () => { B.classList.remove("in"); history.state?.in && history.back() });
+addEventListener("popstate", () => B.classList.remove("in"));
+function enter() { if (!B.classList.contains("in")) { B.classList.add("in"); if (matchMedia("(max-width:700px)").matches) history.pushState({in: true}, "") } }
+let install = null;
+addEventListener("beforeinstallprompt", e => { e.preventDefault(); install = e });
+addEventListener("appinstalled", () => { install = null; toast("האפליקציה הותקנה") });
 function pick() {
   const h = host(); if (!h) return;
   const want = openOf[h.id], s = h.sessions.find(s => s.key === want) || h.sessions.find(s => kind(s) === "wait") || h.sessions[0];
@@ -188,7 +195,7 @@ function draw() {
     const out = [];
     for (const [k, t] of [["wait", T("מחכים לכם")], ["work", T("עובדים")], ["idle", T("פנויים")]]) {
       const r = (h?.sessions || []).filter(s => kind(s) === k);
-      if (r.length) out.push(el("h2", {text: t}), ...r.map(s => el("button", {class: "s", "data-key": s.key, "aria-current": String(s.key === cur.key && !g), onclick: () => open(s.key)},
+      if (r.length) out.push(el("h2", {text: t}), ...r.map(s => el("button", {class: "s", "data-key": s.key, "aria-current": String(s.key === cur.key && !g), onclick: () => { open(s.key); enter() }},
         el("i", {class: "lamp " + k}), el("div", {}, el("b", {text: nameOf(s)}), el("span", {text: (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)})))));
     }
     if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T("אין כרגע חיבור למחשב הזה")}));
@@ -199,6 +206,7 @@ function draw() {
   $("sub").textContent = g ? "" : s ? line(s) : "";
   $("stop").hidden = g || !s || s.status !== "busy";
   const waits = hosts.reduce((n, h) => n + h.sessions.filter(s => kind(s) === "wait").length, 0);
+  try { waits ? navigator.setAppBadge?.(waits) : navigator.clearAppBadge?.() } catch {}
   document.title = waits ? `(${waits}) ${BRAND}` : BRAND;
   B.classList.toggle("x", !g && !!s && other());
   $("rev").hidden = g || !s || other(); $("rev").disabled = s?.review?.state === "run";
@@ -570,7 +578,8 @@ async function settings() {
   const say = (label, k) => row(label, null, sw(label, store.get(k, false) && "Notification" in window && Notification.permission === "granted", async v => {
     if (v && (!("Notification" in window) || await Notification.requestPermission() !== "granted")) { toast(T("הדפדפן לא מרשה התראות מהאתר הזה.")); return false } store.set(k, v) }));
   S.replaceChildren(...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
-    soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
+    soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), ...(matchMedia("(display-mode: standalone)").matches ? [] : [row(T("אפליקציה"), install ? T("Swaipi בחלון משלו, עם סמל במחשב") : T("ב-Chrome או Edge: תפריט הדפדפן ואז התקנה. ב-Safari: שיתוף ואז הוספה למסך הבית או ל-Dock"),
+      install && el("button", {class: "sm", text: T("התקנה"), onclick: async () => { install.prompt(); await install.userChoice; install = null; settings() }}))]), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
   quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המחשב הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
     c.seen && !c.this && el("button", {class: "sm", text: T("הסרת גישה"), onclick: async () => { if (await box(T(`להסיר את הגישה של ${c.name}?`), T("כדי לחזור הוא יצטרך קוד חדש מהשרת."), T("הסרה"))) try { await act("forget", {id: c.id}); settings() } catch {} }})))) }));
 }
@@ -585,7 +594,7 @@ async function drawSoftware(S, no) {
 let page = "set", tick = null;
 const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", talk: "צ'אט"};
 function show(p) {
-  page = p; clearInterval(tick); setNo++; B.classList.add("g"); $("set").replaceChildren(); draw(); watch();
+  page = p; clearInterval(tick); setNo++; B.classList.add("g"); enter(); $("set").replaceChildren(); draw(); watch();
   ({set: settings, conn: connections, agents, talk})[p]();
 }
 const here = (p, no) => page === p && no === setNo && B.classList.contains("g");
@@ -600,7 +609,7 @@ async function agents() {
       ...(s.review?.state === "run" ? [{title: T("Code Review של Codex"), who: "Codex", start: s.review.at * 1000, h, s}] : [])]));
     const all = got.flatMap(([h, r]) => (r || []).map(a => ({...a, h, s: h.sessions.find(s => s.key === a.session)}))), on = all.filter(a => a.on), off = all.filter(a => !a.on).slice(0, 30);
     const busy = hosts.flatMap(h => h.sessions.filter(s => s.status === "busy").map(s => ({h, s})));
-    const jump = x => el("button", {class: "sm", text: T("פתיחה"), onclick: () => { cur.host = x.h.id; open(x.s?.key || x.session) }}), from = x => `${x.s ? nameOf(x.s) : x.session} · ${T(x.h.label)}`;
+    const jump = x => el("button", {class: "sm", text: T("פתיחה"), onclick: () => { cur.host = x.h.id; open(x.s?.key || x.session); enter() }}), from = x => `${x.s ? nameOf(x.s) : x.session} · ${T(x.h.label)}`;
     const mins = t => { const m = Math.max(0, Math.round((Date.now() - t) / 60000)); return m < 1 ? T("פחות מדקה") : m === 1 ? T("דקה") : T(`${m} דקות`) };
     S.replaceChildren(
       el("div", {}, el("h2", {text: T(`סוכנים שרצים עכשיו: ${on.length + helpers.length}`)}), el("p", {class: "n", text: T("סוכני משנה שהסשנים הפעילו, ועוזרים של פיצול ו-Code Review.")}),

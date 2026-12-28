@@ -52,7 +52,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 ACTIONS = {"review_scopes", "send", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -180,7 +180,7 @@ def login_of(req):
 
 SECURITY = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                               "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
+                               "img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
                                "require-trusted-types-for 'script'; trusted-types 'none'",
     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
     "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin",
@@ -1169,6 +1169,12 @@ def page(name, kind):
     return h
 
 
+def icon(name):
+    async def h(req):
+        return web.FileResponse(os.path.join(HERE, "static", name))
+    return h
+
+
 async def renew(ctx):
     """Tailscale renews the certificate; load the new one without a restart."""
     crt, key = os.path.join(CONF["cert"], "cert.pem"), os.path.join(CONF["cert"], "key.pem")
@@ -1194,6 +1200,8 @@ async def main():
     app.add_routes([
         web.get("/", page("index.html", "text/html")), web.get("/app.js", page("app.js", "text/javascript")), web.get("/i18n.js", page("i18n.js", "text/javascript")),
         web.get("/app.css", page("app.css", "text/css")), web.get("/icon.svg", page("icon.svg", "image/svg+xml")),
+        web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
+        *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
         web.get("/ws", ws), web.get("/api/me", me), web.post("/api/logout", logout),
         web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
         web.post("/api/login/start", login_start), web.post("/api/login/finish", login_finish)])
