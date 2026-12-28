@@ -6,7 +6,8 @@ import time
 now = int(time.time() * 1000)
 S = [("checkout", "waiting", "permission prompt", 1), ("website", "busy", None, 6), ("mobile-app", "busy", None, 2), ("docs", "idle", None, 14), ("billing", "idle", None, 70)]
 LIST = [{"key": k, "name": k, "cwd": "~/projects/" + k, "status": s, "waitingFor": w, "since": now - m * 60000, "protected": False, "control": True,
-         "kind": "codex" if k == "mobile-app" else "claude"} for k, s, w, m in S]
+         "kind": "codex" if k == "mobile-app" else "claude",
+         "last": "Updated the install guide and added an example." if k == "docs" else None} for k, s, w, m in S]
 CHAT = {"sig": "1", "model": "Opus 5.6", "mode": "manual", "more": False, "items": [
     {"k": "me", "id": "1", "text": "Add total refunds to the daily report, and check that the sums match the register."},
     {"k": "did", "id": "2", "tools": [{"name": "Read", "what": "reports/daily.py"}, {"name": "Edit", "what": "reports/daily.py"}, {"name": "Bash", "what": "Run the report tests"}]},

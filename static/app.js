@@ -206,19 +206,28 @@ function watch() {
 }
 document.addEventListener("visibilitychange", watch);
 let listSig = "";
+/* Something was done there since it was last open on this computer. */
+const seenAt = store.get("seen", {}), born = store.get("born", 0) || (store.set("born", Date.now()), Date.now());
+const fresh = (h, s) => !!s.since && s.since > (seenAt[h.id + "/" + s.key] || born) && !(h.id === cur.host && s.key === cur.key);
+function saw() { if (cur.key && !document.hidden && !B.classList.contains("g")) { const k = cur.host + "/" + cur.key; if (Date.now() - (seenAt[k] || 0) > 5000) { seenAt[k] = Date.now(); store.set("seen", seenAt) } } }
 function draw() {
+  saw();
   const g = B.classList.contains("g"), s = session(), h = host();
-  const sig = JSON.stringify([cur, g, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s)])])]);
+  const sig = JSON.stringify([cur, g, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s), s.last, fresh(h, s)])])]);
   if (sig !== listSig) {
     listSig = sig;
     const focus = document.activeElement?.dataset?.key;
     $("pc").replaceChildren(...hosts.map(h => el("button", {"aria-pressed": String(h.id === cur.host), "data-down": !h.up, text: T(h.label),
       title: h.up ? null : T("אין חיבור למחשב הזה"), onclick: () => { cur.host = h.id; cur.key = null; store.set("host", h.id); clear(); pick(); draw(); watch() }})));
-    const out = [];
-    for (const [k, t] of [["wait", T("מחכים לכם")], ["work", T("עובדים")], ["idle", T("פנויים")]]) {
+    const out = [], cell = (x, s, k) => el("button", {class: "s", "data-key": s.key, "aria-current": String(x.id === cur.host && s.key === cur.key && !g), onclick: () => { if (x.id !== cur.host) { cur.host = x.id; cur.key = null } open(s.key); enter() }},
+      el("i", {class: "lamp " + k}), el("div", {}, el("b", {text: nameOf(s)}), el("span", {text: (x !== h ? T(x.label) + " · " : "") + (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)}),
+        k === "idle" && s.last && fresh(x, s) ? flow(el("span", {class: "last", text: s.last})) : ""));
+    /* those that wait come first, from every computer */
+    const wait = [h, ...hosts.filter(x => x !== h)].flatMap(x => (x?.sessions || []).filter(s => kind(s) === "wait").map(s => cell(x, s, "wait")));
+    if (wait.length) out.push(el("h2", {text: T("מחכים לכם")}), ...wait);
+    for (const [k, t] of [["work", T("עובדים")], ["idle", T("פנויים")]]) {
       const r = (h?.sessions || []).filter(s => kind(s) === k);
-      if (r.length) out.push(el("h2", {text: t}), ...r.map(s => el("button", {class: "s", "data-key": s.key, "aria-current": String(s.key === cur.key && !g), onclick: () => { open(s.key); enter() }},
-        el("i", {class: "lamp " + k}), el("div", {}, el("b", {text: nameOf(s)}), el("span", {text: (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)})))));
+      if (r.length) out.push(el("h2", {text: t}), ...r.map(s => cell(h, s, k)));
     }
     if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T("אין כרגע חיבור למחשב הזה")}));
     $("list").replaceChildren(...out);

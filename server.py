@@ -53,7 +53,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 ACTIONS = {"review_scopes", "send", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -1438,7 +1438,7 @@ def hosts_now():
 PUSH = load("push.json", {})          # device token -> {node, cred, lang, env, done}
 PUSH_TEXT = {"wait": {"he": "סשן מחכה לתשובה שלך", "en": "A session is waiting for your answer", "fr": "Une session attend votre réponse"},
              "done": {"he": "סשן סיים לעבוד", "en": "A session has finished", "fr": "Une session a terminé"}}
-PUSH_STATE, PUSH_JWT = {}, {"t": 0, "v": ""}
+PUSH_STATE, PUSH_JWT, PUSH_LIVE = {}, {"t": 0, "v": ""}, {}          # PUSH_LIVE: live token -> the state it shows
 
 
 def push_ready():
@@ -1459,28 +1459,53 @@ def apns_token():
 
 
 async def push_send(kind, place, waits):
+    """One notification to every phone that asked for this kind."""
+    for tok, d in list(PUSH.items()):
+        if kind == "done" and not d.get("done"):
+            continue
+        await push_post(tok, d, "alert", {"aps": {"alert": {"title": "Swaipi", "body": PUSH_TEXT[kind].get(d["lang"], PUSH_TEXT[kind]["en"])}, "sound": "default",
+                                                  "badge": waits, "mutable-content": 1}, "p": place_id(place), "k": kind}, {"apns-collapse-id": sha(place)[:32]})
+
+
+async def push_post(tok, d, kind, body, extra):
+    """kind: "alert" to the phone, or "liveactivity" to the strip on its lock screen (which has a token of its own)."""
     import httpx
-    async with httpx.AsyncClient(http2=True, timeout=20) as c:
-        for tok, d in list(PUSH.items()):
-            if not any(k["id"] == d["cred"] and k["node"] == d["node"] for k in KEYS):          # the phone's access was removed
-                PUSH.pop(tok)
-                continue
-            if kind == "done" and not d.get("done"):
-                continue
-            host = "api.sandbox.push.apple.com" if d["env"] == "dev" else "api.push.apple.com"
-            try:
-                r = await c.post(f"https://{host}/3/device/{tok}", headers={
-                    "authorization": "bearer " + apns_token(), "apns-topic": CONF["apns"]["topic"], "apns-push-type": "alert",
-                    "apns-priority": "10", "apns-expiration": str(int(time.time()) + 3600), "apns-collapse-id": sha(place)[:32]},
-                    json={"aps": {"alert": {"title": "Swaipi", "body": PUSH_TEXT[kind].get(d["lang"], PUSH_TEXT[kind]["en"])}, "sound": "default", "badge": waits},
-                          "p": place_id(place)})
-                if r.status_code == 410 or r.status_code == 400 and "BadDeviceToken" in r.text:
-                    PUSH.pop(tok, None)
-                elif r.status_code != 200:
-                    log("push", r.status_code, r.text[:100])
-            except (httpx.HTTPError, ValueError, OSError) as e:
-                log("push", type(e).__name__)
-    save("push.json", PUSH)
+    if not any(k["id"] == d["cred"] and k["node"] == d["node"] for k in KEYS):          # the phone's access was removed
+        PUSH.pop(tok, None)
+        save("push.json", PUSH)
+        return
+    live = kind == "liveactivity"
+    host = "api.sandbox.push.apple.com" if d["env"] == "dev" else "api.push.apple.com"
+    try:
+        async with httpx.AsyncClient(http2=True, timeout=20) as c:
+            r = await c.post(f"https://{host}/3/device/{d['live'] if live else tok}", headers={
+                "authorization": "bearer " + apns_token(), "apns-topic": CONF["apns"]["topic"] + (".push-type.liveactivity" if live else ""), "apns-push-type": kind,
+                "apns-priority": "10", "apns-expiration": str(int(time.time()) + 3600), **extra}, json=body)
+        if r.status_code == 410 or r.status_code == 400 and "BadDeviceToken" in r.text:
+            d.pop("live", None) if live else PUSH.pop(tok, None)
+            save("push.json", PUSH)
+        elif r.status_code != 200:
+            log("push", r.status_code, r.text[:100])
+    except (httpx.HTTPError, ValueError, OSError) as e:
+        log("push", type(e).__name__)
+
+
+async def push_live(state):
+    """The strip on the lock screen: two numbers and meaningless place numbers; the phone knows which session each one is."""
+    for tok, d in list(PUSH.items()):
+        t = d.get("live")
+        if not t or PUSH_LIVE.get(t) == state:
+            continue
+        PUSH_LIVE[t] = state
+        now, over = int(time.time()), not state["waiting"] and not state["working"]
+        aps = {"timestamp": now, "event": "end" if over else "update", "content-state": state}
+        aps.update({"dismissal-date": now + 600} if over else {"stale-date": now + 3600})
+        if over:
+            PUSH_LIVE.pop(t, None)
+        await push_post(tok, d, "liveactivity", {"aps": aps}, {})
+        if over:
+            d.pop("live", None)
+            save("push.json", PUSH)
 
 
 def place_id(place):
@@ -1495,39 +1520,120 @@ async def push_look():
         for s in a.sessions or []:
             now[f"{a.id}/{s['key']}"] = s["status"]
             waits += s["status"] == "waiting"
+
+    def run(job):
+        t = asyncio.create_task(job)
+        REVIEW_JOBS.add(t)
+        t.add_done_callback(REVIEW_JOBS.discard)
+    run(push_live({"waiting": waits, "working": sum(x == "busy" for x in now.values()), "places": [place_id(p) for p, x in now.items() if x == "waiting"][:3]}))
     for place, st in now.items():
         was = PUSH_STATE.get(place)
         kind = "wait" if st == "waiting" and was and was != "waiting" else "done" if st == "idle" and was == "busy" else None
         if kind and not any(c.view and f"{c.view['host']}/{c.view['key']}" == place for c in CLIENTS):          # someone is looking at it now
-            t = asyncio.create_task(push_send(kind, place, waits))
-            REVIEW_JOBS.add(t)
-            t.add_done_callback(REVIEW_JOBS.discard)
+            run(push_send(kind, place, waits))
     PUSH_STATE.update(now)
 
 
 async def push_do(d, a, c):
     if d["m"] == "push_places":
         return {"ok": True, "r": {place_id(f"{x.id}/{s['key']}"): f"{x.id}/{s['key']}" for x in AGENTS.values() for s in x.sessions or []}}
-    tok = str(a["token"]).lower()
-    if not re.fullmatch(r"[0-9a-f]{64,200}", tok):
+    if d["m"] == "quick_set":
+        k = next((k for k in KEYS if k["id"] == c.cred and k.get("kind") == "device"), None)
+        if not k:
+            return {"ok": False, "err": "הבקשה לא תקינה."}
+        k.pop("quick", None)
+        if a.get("key"):
+            device_key(a["key"])
+            k["quick"] = a["key"]
+        save("passkeys.json", KEYS)
+        log(c.req["node"][1], "quick key", "set" if a.get("key") else "removed")
+        return {"ok": True, "r": {}}
+    tok, live = str(a["token"]).lower(), str(a.get("live") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64,200}", tok) or live and not re.fullmatch(r"[0-9a-f]{64,400}", live):
         return {"ok": False, "err": "הבקשה לא תקינה."}
     if a.get("on"):
-        PUSH[tok] = {"node": c.req["node"][0], "cred": c.cred, "lang": str(a.get("lang"))[:2], "env": "dev" if a.get("env") == "dev" else "prod", "done": bool(a.get("done"))}
+        PUSH[tok] = {"node": c.req["node"][0], "cred": c.cred, "lang": str(a.get("lang"))[:2], "env": "dev" if a.get("env") == "dev" else "prod", "done": bool(a.get("done")), **({"live": live} if live else {})}
     else:
         PUSH.pop(tok, None)
     save("push.json", PUSH)
     return {"ok": True, "r": {"ready": push_ready()}}
 
 
-async def watch_lists():
-    """While someone is signed in: the session list of every machine, every 2 seconds."""
+# ---- Siri, notification buttons and the widget: one signed request at a time ---------------------------------
+# They work without opening the app, so they cannot ask for Face ID. The phone holds a second key for them, made in its
+# secure chip and registered only from a signed-in app. Each request is signed whole, is good for two minutes and once,
+# must come from the same phone on the network, and can do only what is listed here.
+
+QUICK_DO = {"look", "read", "answer", "send", "stop", "chat_send", "chat_open"}
+QUICK_SEEN = {}          # signature -> time
+
+
+async def quick(req):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    try:
+        d = await req.json()
+        k = next(k for k in KEYS if k["id"] == d["id"] and k["node"] == req["node"][0] and k.get("quick"))
+        device_key(k["quick"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi quick\n{ORIGIN}\n{d['q']}".encode(), ec.ECDSA(hashes.SHA256()))
+        q, now = json.loads(d["q"]), time.time()
+        for s in [s for s, t in QUICK_SEEN.items() if now - t > 300]:
+            del QUICK_SEEN[s]
+        once = sha(str(q["once"]))          # not the signature: one signature can be written in two ways
+        if not abs(now - q["t"]) <= 120 or len(str(q["once"])) < 16 or once in QUICK_SEEN or q["m"] not in QUICK_DO:
+            raise ValueError("old or repeated")
+        QUICK_SEEN[once] = now
+        m, a = q["m"], dict(q.get("a") or {})
+    except StopIteration:
+        return bad("צריך לפתוח את Swaipi ולהיכנס פעם אחת.", 403)
+    except (InvalidSignature, KeyError, TypeError, ValueError, AttributeError) as e:
+        log("quick refused", req["node"][1], type(e).__name__)
+        return bad("הבקשה לא תקינה.", 403)
+    try:
+        r = await quick_do(m, a, SimpleNamespace(req=req, cred=k["id"], kick=asyncio.Event()))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        r = {"ok": False, "err": "הבקשה לא תקינה."}
+    return web.json_response(r["r"]) if r["ok"] else bad(r["err"])
+
+
+async def quick_do(m, a, c):
+    if m in ("chat_send", "chat_open"):
+        return await act(c, {"m": m, "a": a})
+    if m == "look" or not any(x.sessions for x in AGENTS.values()):
+        await look_all(4)
+    if m == "look":
+        return {"ok": True, "r": {"hosts": [{"id": h["id"], "label": h["label"], "up": h["up"], "sessions": [
+            {**{x: s.get(x) for x in ("key", "name", "label", "status", "waitingFor", "kind", "since", "last")}, "p": place_id(f"{h['id']}/{s['key']}")} for s in h["sessions"]]} for h in hosts_now()]}}
+    place = next((p for x in AGENTS.values() for s in x.sessions or [] for p in [f"{x.id}/{s['key']}"] if a["p"] in (p, place_id(p))), None)
+    if not place:
+        return {"ok": False, "err": "הסשן לא נמצא. אולי הוא נסגר או מופעל עכשיו מחדש."}
+    host, key = place.split("/", 1)
+    if m != "read":
+        return await act(c, {"m": m, "host": host, "a": {**{x: a[x] for x in ("text", "fp", "n") if x in a}, "key": key}})
+    s = next(s for s in AGENTS[host].sessions if s["key"] == key)
+    r = await AGENTS[host].call("chat", {"key": key, "n": max(1, min(60, int(a.get("n") or 12)))}, 20) if s.get("kind", "claude") == "claude" else {"ok": True, "r": {"items": [], "ask": None}}
+    return {"ok": True, "r": {"place": place, "items": [i for i in r["r"]["items"] if i["k"] in ("me", "it")], "ask": r["r"]["ask"]}} if r["ok"] else r
+
+
+LOOKED = {"t": 0.0}
+
+
+async def look_all(old=0):
+    """Ask every machine for its sessions, unless that was done less than `old` seconds ago."""
     async def one(a):
         r = await a.call("list", {}, 15)
         a.sessions = r["r"] if r["ok"] else None
+    if time.monotonic() - LOOKED["t"] >= old:
+        await asyncio.gather(*(one(a) for a in AGENTS.values()))
+        LOOKED["t"] = time.monotonic()
+
+
+async def watch_lists():
+    """While someone is signed in: the session list of every machine, every 2 seconds."""
     while True:
         push = bool(PUSH) and push_ready()
         if CLIENTS or push:
-            await asyncio.gather(*(one(a) for a in AGENTS.values()))
+            await look_all()
             await tell_all()
             if push:
                 await push_look()
@@ -1612,7 +1718,7 @@ async def act(c, d):
         return await account_do(m, a, c)
     if m == "software":
         return await software()
-    if m in ("push_set", "push_places"):
+    if m in ("push_set", "push_places", "quick_set"):
         return await push_do(d, a, c)
     if m in ("join_new", "join_del"):
         return await join_do(d, a, node)
@@ -1732,7 +1838,7 @@ async def main():
         web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
         web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),
         web.post("/api/login/start", login_start), web.post("/api/device/enrol", device_enrol),
-        web.post("/api/device/start", device_start), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)])
+        web.post("/api/device/start", device_start), web.post("/api/quick", quick), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)])
     run = web.AppRunner(app, access_log=None)
     await run.setup()
     if not CONF["bind"].startswith("100."):

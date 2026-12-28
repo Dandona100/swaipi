@@ -129,6 +129,7 @@ const TEXTS = [
 ["שרת אחר", "Another server", "Autre serveur"],
 ["חיבור הטלפון הזה", "Connect this phone", "Connecter ce téléphone"],
 ["מראה", "Appearance", "Apparence"], ["בהיר", "Light", "Clair"], ["כהה", "Dark", "Sombre"], ["כמו המכשיר", "Same as the device", "Comme l'appareil"],
+["צריך לפתוח את Swaipi ולהיכנס פעם אחת.", "Open Swaipi and sign in once.", "Ouvrez Swaipi et connectez-vous une fois."],
 ["מותקן. נכנסים לחשבון מתוך Claude Code עצמו, בסשן חדש", "Installed. Sign in from Claude Code itself, in a new session", "Installé. Connectez-vous depuis Claude Code, dans une nouvelle session"], ["רק מחשבים וטלפונים מחשבון Tailscale שלך, ורק אחרי כניסה.", "Only computers and phones on your own Tailscale account, and only after signing in.", "Seuls les ordinateurs et téléphones de votre compte Tailscale, et seulement après connexion."],
 ];
 const LANGS = {he: "עברית", en: "English", fr: "Français"};

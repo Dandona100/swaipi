@@ -89,6 +89,41 @@ def find(key):
 
 # ---- list ----------------------------------------------------------------------------------
 
+LAST = {}          # conversation id -> (path, size, the session's last words)
+
+
+def last_words(sid):
+    """The first line of the last thing the session said, read from the end of its file only when the file changed."""
+    if not sid:
+        return None
+    try:
+        path, size, text = LAST.get(sid) or (coord.transcript(sid), -1, None)
+        if not path:
+            return None
+        now = os.path.getsize(path)
+        if now == size:
+            return text
+        with open(path, "rb") as f:
+            f.seek(max(0, now - (256 << 10)))
+            rows = f.read().split(b"\n")
+    except OSError:
+        LAST.pop(sid, None)
+        return None
+    for r in reversed(rows):
+        if b'"assistant"' not in r:
+            continue
+        try:
+            said = [i["text"] for i in to_items(json.loads(r)) if i["k"] == "it"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if said:
+            lines = [re.sub(r"[*`#>|]+", "", l).strip() for l in said[-1].splitlines()]
+            text = next((l for l in lines if re.search(r"\w", l)), "")[:200] or text
+            break
+    LAST[sid] = (path, now, text)
+    return text
+
+
 def m_list(a):
     extra = {}
     for f in glob.glob(os.path.join(HOME, ".claude/sessions/*.json")):
@@ -104,7 +139,8 @@ def m_list(a):
         out.append({"key": s["key"], "name": s["name"], "cwd": (s["cwd"] or "").replace(HOME, "~", 1),
                     "status": s["status"], "waitingFor": d.get("waitingFor"),
                     "since": d.get("statusUpdatedAt"), "protected": bool(PROTECTED.search(s["key"])),
-                    "control": bool(s.get("pane")), "kind": "claude"})
+                    "control": bool(s.get("pane")), "kind": "claude",
+                    "last": None if s["status"] == "busy" else last_words(s["sid"])})
     out += [{"key": s["key"], "name": s["name"], "cwd": s["cwd"].replace(HOME, "~", 1), "status": s["status"], "waitingFor": None,
              "since": None, "protected": False, "control": True, "kind": s["kind"]} for s in tool_sessions()]
     return sorted(out, key=lambda x: x["key"])
