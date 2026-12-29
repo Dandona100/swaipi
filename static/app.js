@@ -319,6 +319,7 @@ function draw() {
     $("list").replaceChildren(...out);
     if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.at === focus)?.focus();
   }
+  for (const [id, p] of [["gear", "set"], ["goConn", "conn"], ["goAgents", "agents"]]) g && page === p ? $(id).setAttribute("aria-current", "page") : $(id).removeAttribute("aria-current");
   $("ttl").textContent = g ? T(PAGES[page]) : s ? nameOf(s) : cur.key ? T("הסשן לא פעיל כרגע") : "";
   $("sub").textContent = g ? "" : s ? (hosts.length > 1 ? T(h.label) + " · " : "") + line(s) : ""; ring(); if (s && h?.up && !g && !other() && !document.hidden) quiet(limits(h, s));
   $("stop").hidden = g || !s || s.status !== "busy";
