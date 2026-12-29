@@ -222,7 +222,7 @@ function dayName(t) {
   const ago = Math.round((n - d) / 864e5); return ago <= 0 ? T("היום") : ago === 1 ? T("אתמול") : d.toLocaleDateString(LANG, ago < 7 ? {weekday: "long"} : {day: "numeric", month: "long", ...(d.getFullYear() !== n.getFullYear() && {year: "numeric"})});
 }
 function drawSort() {
-  $("sort").replaceChildren(...[["project", "פרויקטים"], ["day", "אחרונים"], ["host", "מחשבים"]].filter(([k]) => k !== "host" || hosts.length > 1).map(([k, t]) =>
+  $("sort").replaceChildren(...[["project", "פרויקטים"], ["day", "אחרונים"], ["host", "מכונות"]].filter(([k]) => k !== "host" || hosts.length > 1).map(([k, t]) =>
     el("button", {"aria-pressed": String(k === sortBy), text: T(t), onclick: () => { sortBy = k; store.set("sort", k); draw(); $("list").scrollTop = 0 }})));
 }
 const NICE = {"permission prompt": T("מבקש אישור לפעולה"), "input needed": T("שאל שאלה")};
