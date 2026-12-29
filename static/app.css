@@ -111,7 +111,7 @@ body.g #rev{display:none}
 .foot{gap:0}.foot button{padding:7px 10px}
 body.x .chat,body.x .write,body.x .jump,body.x .view{display:none}body.x:not(.g) .term{display:flex}
 .link{display:inline-block;text-decoration:none}.bigcode{font:600 26px "DejaVu Sans Mono",Consolas,monospace;letter-spacing:.08em;color:var(--ink)!important;text-align:center;background:var(--ground);border-radius:12px;padding:12px}
-.talkTop{display:flex;gap:10px}.talkTop select{flex:1;min-width:0}.by{color:var(--soft);font-size:13px}.stick{position:sticky;bottom:0;background:var(--paper);width:100%}
+
 .set .col .col{width:100%;max-width:none;gap:18px}.set .box{max-width:none}
 .cmd{background:var(--ground);border-radius:10px;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 "DejaVu Sans Mono",Consolas,monospace;text-align:left}.dlg .tick{display:flex;gap:10px;align-items:center}.dlg .tick input{width:18px;height:18px}.dlg .tick span{margin:0}
 .brand{direction:ltr;margin:0 0 12px;padding-inline:4px;font-weight:700;font-size:17px;color:var(--gold);text-align:center}.door .brand{margin-bottom:18px;color:var(--gold)}
@@ -139,8 +139,7 @@ body:not(.in) .main,body.in .side{display:none}.main{margin:0;border-radius:0;pa
 .list h2.proj{display:flex}.proj button{font:inherit;color:inherit;border-radius:6px;padding:0 2px}.proj button:hover{color:var(--ink);background:var(--hover)}
 .tr{display:flex;align-items:start}.tr .s{flex:1;min-width:0}.fold{color:var(--soft);padding:9px 8px;border-radius:9px;font-size:14px;white-space:nowrap}.fold:hover{background:var(--hover)}
 .kids{margin-inline-start:15px;padding-inline-start:5px;border-inline-start:2px solid var(--line)}
-.talkTop{flex-wrap:wrap;align-items:center}.talkName{flex:1 1 180px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.past{margin-top:12px;border:1px solid var(--line);border-radius:var(--r);padding:12px}.past input{width:100%;padding:9px 12px;border:1px solid var(--edge);border-radius:10px;background:var(--paper)}
-.chats{max-height:46vh;overflow:auto;margin-top:8px}.chats h2{font-size:14px;color:var(--soft);margin:12px 10px 4px}.chats .s{grid-template-columns:0 1fr;gap:0}.chats .s[aria-current=true]{background:var(--gold-tint)}
 .used td,.used th{white-space:nowrap}.dlg .tb{max-height:32vh;overflow:auto;margin:10px 0}
 .used{border-collapse:collapse;font-size:14px;width:100%}.used td,.used th{border-bottom:1px solid var(--line);padding:6px 9px;text-align:start}.dlg:has(.used){width:min(680px,94vw)}
+.ring{margin-inline-start:auto;flex:none;width:44px;height:44px;border-radius:50%;padding:0;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;--c:var(--brass);background:radial-gradient(closest-side,var(--paper) 78%,transparent 80%),conic-gradient(var(--c) calc(var(--p)*1%),var(--line) 0)}.ring[data-high=true]{--c:var(--ember)}.ring[hidden]{display:none}.ring+.view{margin-inline-start:0}.ring[hidden]+.view{margin-inline-start:auto}
+.meter{background:var(--ground);border-radius:14px;padding:13px 15px;margin:8px 0}.meter p{display:flex;justify-content:space-between;gap:12px;margin:0 0 8px}.meter p span,.meter small{color:var(--soft);font-size:14px}.bar2{height:7px;border-radius:4px;margin-bottom:6px;background:var(--line);overflow:hidden}.bar2:before{content:"";display:block;height:100%;width:var(--p);background:var(--brass);border-radius:4px}.bar2[data-high=true]:before{background:var(--ember)}.dlg h3{font-size:15px;color:var(--soft);margin:18px 0 6px}

@@ -35,6 +35,10 @@ def answer(m, a):
         return {"same": True} if a.get("sig") == "1" else CHAT if a["key"] == "checkout" else dict(CHAT, ask=None)
     if m == "screen":
         return {"same": True} if a.get("sig") else TERM
+    if m == "limits":
+        now = time.time()
+        return {"read": now - 70, "windows": [{"kind": "five", "name": None, "pct": 34, "at": now + 9000}, {"kind": "week", "name": None, "pct": 81, "at": now + 260000},
+                {"kind": "model", "name": "Fable", "pct": 12, "at": now + 260000}], "context": {"used": 76800, "size": 1000000, "pct": 7.7, "model": "Opus 5.6"}}
     if m in ("usage", "usage_all"):
         u = {"in": 1200, "out": 84000, "read": 9200000, "write": 410000, "n": 212, "all": 9695200}
         if m == "usage_all":

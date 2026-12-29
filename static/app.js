@@ -135,7 +135,7 @@ const quiet = p => p.catch(() => {});
 
 /* choices kept on the server, so every computer opens the same way */
 function followPrefs(p) {
-  for (const k of ["lang", "autoSplit", "talkWith"]) if (k in p) store.set(k, p[k]);
+  for (const k of ["lang", "autoSplit"]) if (k in p) store.set(k, p[k]);
   if (p.lang && LANGS[p.lang] && p.lang !== LANG) location.reload();
 }
 function choose(k, v) { store.set(k, v); return ask("prefs", {set: {[k]: v}}) }
@@ -176,10 +176,31 @@ const USED = [["out", "פלט"], ["in", "קלט חדש"], ["write", "נכתב ל
 const WHAT_USED = "טוקנים שנרשמו בקובצי השיחה, כולל סוכני המשנה. זו לא עלות ולא אחוז מהמכסה של המנוי.";
 const usedTable = (first, rows) => el("div", {class: "tb"}, el("table", {class: "used"}, el("tr", {}, el("th", {text: T(first)}), USED.map(([, t]) => el("th", {text: T(t)}))), rows.map(([n, r]) => el("tr", {}, el("td", {}, n), USED.map(([k]) => el("td", {title: r[k].toLocaleString(LANG), text: big(r[k])}))))));
 const dayOf = d => new Date(d + "T12:00").toLocaleDateString(LANG, {day: "numeric", month: "numeric", year: "2-digit"});
+/* How much of the subscription is used, as in the Claude app: a ring at the top of the session, and the whole of it by a press. */
+const LIM = new Map(), pctOf = n => Math.round(n) + "%", limName = w => w.kind === "five" ? T("5 השעות הנוכחיות") : w.kind === "week" ? T("כל המודלים") : w.name || "";
+function whenOf(t) { const d = new Date(t * 1000), day = d.toDateString() === new Date().toDateString(); return d.toLocaleString(LANG, day ? {hour: "2-digit", minute: "2-digit"} : {weekday: "long", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit"}) }
+async function limits(h, s, force) {
+  const k = h.id + "/" + s.key, was = LIM.get(k); if (!force && was && Date.now() - was.t < 120000) return was.r;
+  LIM.set(k, {t: Date.now(), r: was?.r}); try { const r = await ask("limits", {key: s.key}, h.id); LIM.set(k, {t: Date.now(), r}); ring(); return r } catch (e) { if (force) throw e }
+}
+function ring() {
+  const s = session(), b = $("lim"), r = s && LIM.get(cur.host + "/" + s.key)?.r, w = r?.windows.find(w => w.kind === "five"); b.hidden = !w || B.classList.contains("g") || other(); if (b.hidden) return;
+  b.textContent = Math.round(w.pct); b.style.setProperty("--p", w.pct); b.dataset.high = w.pct >= 80; b.title = T("מכסה ושימוש"); b.setAttribute("aria-label", T(`מכסה ושימוש: ${pctOf(w.pct)}`));
+}
+const meter = (name, pct, more) => el("div", {class: "meter"}, el("p", {}, el("b", {}, el("bdi", {text: name})), el("span", {text: T(`${pctOf(pct)} בשימוש`)})), (el("div", {class: "bar2", role: "img", "aria-label": pctOf(pct), "data-high": String(pct >= 80)})), el("small", {text: more}));
+function drawLimits(D, r) {
+  const five = r.windows.filter(w => w.kind === "five"), week = r.windows.filter(w => w.kind !== "five"), c = r.context, one = w => { const m = meter(limName(w), w.pct, w.at ? T(`מתאפס: ${whenOf(w.at)}`) : ""); m.style.setProperty("--p", w.pct + "%"); return m }, out = [];
+  out.push(...five.map(one)); if (week.length) out.push(el("h3", {text: T("מכסה שבועית")}), ...week.map(one));
+  if (!r.windows.length) out.push(el("p", {class: "n", text: T("אין נתוני מכסה. הם קיימים רק במנוי של Claude.")})); else out.push(el("small", {class: "n", text: T("המכסה משותפת לכל הסשנים בחשבון. נקרא ") + ago(r.read * 1000)}));
+  if (c) { out.push(el("h3", {text: T("חלון ההקשר")})); const m = meter(c.model, c.pct || 0, T(`${big(c.used)} מתוך ${big(c.size || 0)} טוקנים`)); m.style.setProperty("--p", (c.pct || 0) + "%"); out.push(m) }
+  D.replaceChildren(...out);
+}
 async function usage(h, s) {
-  toast("סופרים..."); let r; try { r = await act("usage", {key: s.key}, h.id) } catch { return } $("toast").hidden = true;
-  await box(T("שימוש: ") + nameOf(s), T(WHAT_USED), null, [], [el("p", {text: T(`מאז ${dayOf(r.since)}: `) + big(r.total.all) + " · " + T(`תשובות: ${r.total.n}`) + (r.agents ? " · " + T(`מתוכם בסוכני משנה: ${big(r.agents)}`) : "")}),
-    usedTable("מודל", r.models.map(m => [el("bdi", {text: m.model}), m])), usedTable("יום", r.days.map(d => [el("bdi", {text: dayOf(d.day), title: d.models.map(m => `${m.model}: ${big(m.all)}`).join("\n")}), d]))]);
+  const top = el("div", {}, el("p", {class: "n", text: T("בודקים את המכסה...")})), more = el("div", {}, el("p", {class: "n", text: T("סופרים...")})), fail = D => e => D.replaceChildren(el("p", {class: "n", text: T(e.message)}));
+  const read = () => limits(h, s, true).then(r => drawLimits(top, r), fail(top)); read();
+  ask("usage", {key: s.key}, h.id).then(r => more.replaceChildren(el("p", {text: T(`מאז ${dayOf(r.since)}: `) + big(r.total.all) + " · " + T(`תשובות: ${r.total.n}`) + (r.agents ? " · " + T(`מתוכם בסוכני משנה: ${big(r.agents)}`) : "")}),
+    usedTable("מודל", r.models.map(m => [el("bdi", {text: m.model}), m])), usedTable("יום", r.days.map(d => [el("bdi", {text: dayOf(d.day), title: d.models.map(m => `${m.model}: ${big(m.all)}`).join("\n")}), d])), el("p", {class: "n", text: T(WHAT_USED)})), fail(more));
+  await box(T("שימוש: ") + nameOf(s), null, null, [], [top, el("button", {type: "button", class: "sm", text: T("רענון"), onclick: read}), el("h3", {text: T("פירוט הסשן")}), more]);
 }
 async function heaviest() {
   const no = ++setNo, S = $("set"), D = el("div", {}, el("h2", {text: T("הסשנים הפתוחים, מהכבד לקל")}), el("p", {class: "n", text: T("לפי שבעת הימים האחרונים. ") + T(WHAT_USED)}), el("p", {class: "n", text: T("סופרים...")})); S.replaceChildren(D);
@@ -296,7 +317,7 @@ function draw() {
     if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.key === focus)?.focus();
   }
   $("ttl").textContent = g ? T(PAGES[page]) : s ? nameOf(s) : cur.key ? T("הסשן לא פעיל כרגע") : "";
-  $("sub").textContent = g ? "" : s ? line(s) : "";
+  $("sub").textContent = g ? "" : s ? line(s) : ""; ring(); if (s && h?.up && !g && !other() && !document.hidden) quiet(limits(h, s));
   $("stop").hidden = g || !s || s.status !== "busy";
   const waits = hosts.reduce((n, h) => n + h.sessions.filter(s => kind(s) === "wait").length, 0);
   try { waits ? navigator.setAppBadge?.(waits) : navigator.clearAppBadge?.() } catch {}
@@ -552,8 +573,7 @@ function files() { const at = cur.host + "/" + cur.key, {host, key} = cur; if (!
 function showTray() { $("tray").replaceChildren(...(cur.key ? [files().E] : [])) }
 const picker = add => { const i = el("input", {type: "file", multiple: true}); i.addEventListener("change", () => add([...i.files])); i.click() };
 /* Where a pasted or dropped file goes: the chat page, or the open session. */
-let talkTray = null;
-const target = () => B.classList.contains("g") ? page === "talk" ? talkTray : null : cur.key && !B.classList.contains("t") && !other() ? files() : null;
+const target = () => B.classList.contains("g") ? null : cur.key && !B.classList.contains("t") && !other() ? files() : null;
 $("attach").addEventListener("click", () => picker(f => files().add(f)));
 document.addEventListener("paste", e => { const f = [...e.clipboardData?.files || []], t = f.length && !$("dlg").open && target(); if (t) { e.preventDefault(); t.add(f) } });
 for (const t of ["dragenter", "dragover", "dragleave", "drop"]) document.addEventListener(t, e => {
@@ -753,13 +773,14 @@ async function drawSoftware(S, no) {
 }
 /* ---- pages that are not one session: settings, connections, agents, chat ---- */
 let page = "set", tick = null;
-const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", talk: "צ'אט", use: "שימוש"};
+const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", use: "שימוש"};
 function show(p) {
   page = p; clearInterval(tick); setNo++; B.classList.add("g"); enter(); $("set").replaceChildren(); draw(); watch();
-  ({set: settings, conn: connections, agents, talk, use: heaviest})[p]();
+  ({set: settings, conn: connections, agents, use: heaviest})[p]();
 }
 const here = (p, no) => page === p && no === setNo && B.classList.contains("g");
-for (const [id, p] of [["gear", "set"], ["goConn", "conn"], ["goAgents", "agents"], ["goTalk", "talk"]]) $(id).addEventListener("click", () => show(p));
+$("lim").addEventListener("click", () => usage(host(), session()));
+for (const [id, p] of [["gear", "set"], ["goConn", "conn"], ["goAgents", "agents"]]) $(id).addEventListener("click", () => show(p));
 
 async function agents() {
   const no = ++setNo, S = $("set"); S.replaceChildren(el("p", {class: "n", text: T("בודקים מה רץ...")}));
@@ -784,16 +805,12 @@ async function agents() {
   await load(); clearInterval(tick); tick = setInterval(load, 4000);
 }
 
-const PROV = {anthropic: "Anthropic (Claude)", openai: "OpenAI (GPT)", xai: "xAI (Grok)"};
 async function connections() {
-  const no = ++setNo, S = $("set"), top = el("div", {}, el("h2", {text: T("מפתחות API")}), el("p", {class: "n", text: T("השימוש במפתח מחויב אצל הספק בנפרד מהמנוי, ונעשה רק בצ'אט כשבוחרים בו. המפתח נשמר רק בשרת ולא מוצג שוב.")}));
-  const keys = r => { while (top.children.length > 2) top.lastChild.remove(); top.append(...Object.entries(PROV).map(([p, name]) => r[p]
-    ? row(name, T(`מחובר, מפתח שמסתיים ב-${r[p].end}`), el("button", {class: "sm", text: T("הסרה"), onclick: async () => { if (await box(T(`להסיר את המפתח של ${name}?`), T("המפתח יימחק מהשרת. כדי לבטל אותו לגמרי צריך למחוק אותו גם אצל הספק."), T("הסרה"))) try { keys(await act("key_del", {p})) } catch {} }}))
-    : row(name, T("לא מחובר"), el("button", {class: "sm", text: T("הוספת מפתח"), onclick: async () => { const i = el("input", {type: "password", autocomplete: "off", dir: "ltr", required: true}); if (await box(T(`מפתח API של ${name}`), T("המפתח ייבדק מול הספק ואז יישמר."), T("שמירה"), [{label: T("מפתח"), el: i}])) try { const k = i.value; i.value = ""; keys(await act("key_set", {p, key: k})); toast("המפתח נשמר") } catch {} }})))) };
+  const no = ++setNo, S = $("set");
   const boxes = hosts.map(h => el("div", {}, el("h2", {text: T(h.label)}), el("p", {class: "n", text: h.up ? T("בודקים...") : T("אין כרגע חיבור למחשב הזה")})));
   S.replaceChildren(el("div", {}, el("h2", {text: T("מחשבים במערכת")}), el("p", {class: "n", text: T("אחרי ההוספה הסשנים של המחשב מופיעים כאן, והשמות וההגדרות משותפים לכל המחשבים.")}),
     ...hosts.filter(h => h.joined).map(h => row(h.label, h.up ? T("מחובר") : T("אין כרגע חיבור למחשב הזה"), el("button", {class: "sm", text: T("הסרה"), onclick: async () => { if (await box(T(`להסיר את ${h.label}?`), T("הסשנים שלו ימשיכו לרוץ, אבל לא יופיעו כאן."), T("הסרה"))) try { await act("join_del", {id: h.id}); setTimeout(connections, 500) } catch {} }}))),
-    row(T("מחשב חדש"), T("Linux או Mac שמחובר לרשת הפרטית שלך ב-Tailscale"), el("button", {class: "sm", text: T("הוספת מחשב"), onclick: addComputer}))), ...boxes, top); quiet(ask("key_list", {}).then(r => here("conn", no) && keys(r)));
+    row(T("מחשב חדש"), T("Linux או Mac שמחובר לרשת הפרטית שלך ב-Tailscale"), el("button", {class: "sm", text: T("הוספת מחשב"), onclick: addComputer}))), ...boxes);
   hosts.forEach((h, n) => h.up && machine(h, boxes[n], no));
 }
 async function addComputer() {
@@ -822,42 +839,6 @@ async function device(tool, h) {          // the provider's own page does the si
   await box(T(`חיבור ${tool === "codex" ? "Codex" : "Grok"}`), T("פותחים את הקישור, נכנסים לחשבון שרוצים לחבר ומזינים שם את הקוד."), null, [], [el("p", {}, el("a", {class: "go link", href: r.url, target: "_blank", rel: "noopener noreferrer", text: T("פתיחת דף החיבור")})), r.code && el("p", {class: "bigcode", dir: "ltr", text: r.code}), say]);
   if (open) { open = false; quiet(ask("login_cancel", {tool}, h.id)) } await wait;
 }
-let talkId = null;
-async function talk() {
-  const no = ++setNo, S = $("set"); let L; try { L = await ask("chat_list", {}) } catch (e) { return S.replaceChildren(el("p", {text: T(e.message)})) } if (!here("talk", no)) return;
-  const nice = m => { const x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(m); return x ? `${x[1][0].toUpperCase()}${x[1].slice(1)} ${x[2]}${x[3] ? "." + x[3] : ""}` : m };
-  const eng = [...L.subs.claude.map(m => ["claude|" + m, `${nice(m)} · ${T("מנוי")}`]), ["codex|", `Codex · ${T("מנוי")}`], ...Object.entries(L.keys).flatMap(([p, k]) => (k?.models || []).map(m => [p + "|" + m, `${nice(m)} · API`]))];
-  const pick = el("select", {class: "chip", "aria-label": T("מודל")}, eng.map(([v, t]) => el("option", {value: v, text: t}))), saved = store.get("talkWith", eng[0][0]); pick.value = eng.some(e => e[0] === saved) ? saved : eng[0][0]; pick.addEventListener("change", () => quiet(choose("talkWith", pick.value)));
-  const msgs = el("div", {class: "col"}), tx = el("textarea", {"aria-label": T("הודעה"), placeholder: T("כתבו הודעה")}), go = el("button", {class: "go", text: T("שליחה")});
-  const find = el("input", {type: "search", placeholder: T("חיפוש בשיחות"), "aria-label": T("חיפוש בשיחות")}), rows = el("div", {class: "chats"}), old = el("div", {class: "past", hidden: true}, find, rows), name = el("b", {class: "talkName", dir: "auto"});
-  const fillList = (got = L.chats) => {
-    const by = new Map(); for (const c of got.slice(0, 400)) by.set(c.project, [...(by.get(c.project) || []), c]);
-    const cell = c => el("button", {class: "s", "aria-current": String(c.id === talkId), onclick: () => { talkId = c.id; old.hidden = true; fillList(); load() }}, el("i"), el("div", {}, el("b", {dir: "auto", text: c.title}), el("span", {text: ago(c.at * 1000) + (c.from === "claude" ? " · " + T("מאפליקציית Claude") : "")})));
-    rows.replaceChildren(...[...by].sort((a, b) => !a[0] - !b[0] || projectName(a[0]).localeCompare(projectName(b[0]))).flatMap(([p, r]) => [el("h2", {}, el("bdi", {text: p ? projectName(p) : T("בלי פרויקט")})), ...r.map(cell)]), got.length > 400 ? el("p", {class: "n", text: T("מוצגות 400 השיחות האחרונות. את השאר מוצאים בחיפוש.")}) : got.length ? "" : el("p", {class: "n", text: T("לא נמצאו שיחות.")}));
-    const c = L.chats.find(c => c.id === talkId); name.textContent = c ? c.title : T("שיחה חדשה"); move.hidden = gone.hidden = !talkId;
-  };
-  let later; find.addEventListener("input", () => { clearTimeout(later); later = setTimeout(async () => { const q = find.value.trim(); if (!q) return fillList(); const r = await ask("chat_list", {q}).catch(() => null); if (r && find.value.trim() === q && here("talk", no)) fillList(r.chats) }, 300) });
-  const btn = (t, fn) => el("button", {class: "sm", text: T(t), onclick: fn});
-  const move = btn("פרויקט", async () => { const c = L.chats.find(c => c.id === talkId); if (!c) return; const p = projectPick(c.project, T("בלי פרויקט")); if (!await box(T("פרויקט"), c.title, T("שמירה"), [{label: T("פרויקט"), el: p}])) return; const id = await chosen(p); if (id === undefined) return; try { await act("proj_put", {chat: c.id, id}); L = await ask("chat_list", {}); fillList() } catch {} });
-  const gone = btn("מחיקה", async () => { if (!talkId || !await box(T("למחוק את השיחה?"), T("אי אפשר לשחזר אותה."), T("מחיקה"))) return; try { await act("chat_del", {id: talkId}); talkId = null; talk() } catch {} });
-  const bring = btn("ייבוא מ-Claude", async () => {
-    const f = el("input", {type: "file", accept: ".zip,.json", required: true}); if (!await box(T("ייבוא שיחות מאפליקציית Claude"), T("ב-Claude: הגדרות, פרטיות, ייצוא נתונים. מגיע אימייל עם קישור להורדת קובץ, ואותו בוחרים כאן. אפשר לייבא שוב בכל זמן, בלי כפילויות."), T("ייבוא"), [{label: T("הקובץ שהורדת"), el: f}]) || !f.files[0]) return;
-    bring.disabled = true; bring.textContent = T("מייבאים...");
-    try { const r = await fetch("/api/import", {method: "POST", body: f.files[0]}), d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.err || T("הפעולה נכשלה.")); toast(T(`נוספו ${d.new} שיחות, עודכנו ${d.more}.`)); if (here("talk", no)) { L = await ask("chat_list", {}); old.hidden = false; fillList() } } catch (x) { toast(x.message) }
-    bring.disabled = false; bring.textContent = T("ייבוא מ-Claude");
-  });
-  const shown = f => f.type.startsWith("image/") ? Object.assign(new Image(), {src: "/chatfile/" + f.id, alt: f.name, className: "pic"}) : el("div", {class: "file"}, el("span", {class: "ext", text: f.name.split(".").pop().slice(0, 4)}), el("bdi", {text: f.name}));
-  const up = talkTray = tray((name, data) => act("chat_upload", {name, data}));
-  const paint = c => { msgs.replaceChildren(...(c?.msgs || []).map(m => m.role === "user" ? flow(el("div", {class: "me"}, m.content, m.files ? el("div", {class: "pics"}, m.files.map(shown)) : null)) : el("div", {class: "it"}, rich(m.content), el("small", {class: "by", text: m.by === "codex" ? "Codex" : nice(m.by)}))), c?.busy ? el("div", {class: "note", text: T("חושב...")}) : c?.err ? el("div", {class: "note", text: T(c.err)}) : ""); go.disabled = !!c?.busy; const p = S.parentElement; p.scrollTop = p.scrollHeight };
-  const load = async () => { const id = talkId; let c = id && await ask("chat_open", {id}).catch(() => null); if (!here("talk", no) || id !== talkId) return; paint(c); while (c?.busy) { await new Promise(r => setTimeout(r, 1200)); if (!here("talk", no) || id !== talkId) return; const n = await ask("chat_open", {id}).catch(() => null); if (n && !n.busy) paint(n); c = n || c } };
-  const send = async () => { const t = tx.value.trim(); if (!t && !up.all.length || go.disabled) return; if (!up.ready()) return toast("הקבצים עוד עולים. רגע אחד."); go.disabled = true; const sent = up.take(); const [who, model] = pick.value.split("|"); try { const r = await act("chat_send", {id: talkId, text: t, who, model, files: sent.map(f => f.path)}); tx.value = ""; if (r.id !== talkId) { talkId = r.id; L = await ask("chat_list", {}); fillList() } load() } catch { go.disabled = false; up.put(sent) } };
-  tx.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } }); go.addEventListener("click", send);
-  fillList();
-  S.replaceChildren(el("div", {}, el("div", {class: "talkTop"}, name, btn("שיחות קודמות", () => { old.hidden = !old.hidden; if (!old.hidden) find.focus() }), btn("שיחה חדשה", () => { talkId = null; old.hidden = true; fillList(); load(); tx.focus() }), move, gone, bring), old), msgs,
-    el("div", {class: "box stick"}, up.E, tx, el("div", {class: "bar"}, el("button", {type: "button", class: "chip", text: T("צירוף קובץ"), onclick: () => picker(up.add)}), pick, go)));
-  load(); tx.focus();
-}
-
 if (store.get("term", false)) { B.classList.add("t") }
 $("vt").setAttribute("aria-pressed", B.classList.contains("t")); $("vc").setAttribute("aria-pressed", !B.classList.contains("t"));
 door();

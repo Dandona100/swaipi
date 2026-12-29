@@ -968,27 +968,6 @@ def m_helper(a):
     return run_claude(a["id"], text, a["schema"], a["model"], folder)
 
 
-# ---- plain chat through a subscription -----------------------------------------------------------
-
-SAY = {"type": "object", "additionalProperties": False, "required": ["reply"], "properties": {"reply": {"type": "string"}}}
-
-
-def m_say(a):
-    """One reply in a plain chat. It sees only the files the person attached, put in a folder of their own."""
-    if a["who"] != "codex" and not re.fullmatch(r"claude-[a-z0-9-]{3,40}", a["model"]):
-        raise Refused("אין מודל כזה.")
-    with tempfile.TemporaryDirectory(prefix="cw-chat-") as t:
-        paths = []
-        for f in a.get("files", []):
-            p = os.path.join(t, re.sub(r"[^\w.\-]", "_", os.path.basename(f["name"])).lstrip(".")[-90:] or "file")
-            with open(p, "wb") as h:
-                h.write(base64.b64decode(f["data"], validate=True))
-            paths.append(p)
-        if a["who"] == "codex":
-            return run_codex(a["id"], a["text"], SAY, 10, paths)
-        return run_claude(a["id"], a["text"], SAY, a["model"], t if paths else None, 10)
-
-
 # ---- agents at work ----------------------------------------------------------------------------------
 
 def m_agents(a):
@@ -1119,6 +1098,156 @@ def m_usage_all(a):
         if got and got[0]:
             out.append({"key": s["key"], "week": add_up(v for v in got[0].values() if v[0] >= week), "total": add_up(got[0].values())})
     return {"from": week, "sessions": sorted(out, key=lambda x: (-x["week"]["all"], -x["total"]["all"]))}
+
+
+# ---- limits of the subscription, and how full the conversation is -----------------------------------------
+
+LIM = {"t": 0, "r": None}
+ACC_KEEP_S = 240          # the usage endpoint allows few requests an hour
+LINE = re.compile(r"^(Current session|Current week \(([^)]+)\)): (\d+(?:\.\d+)?)% used(?:.*? resets (.+?) \(([^)]+)\))?", re.M)
+
+
+def run_gui(cmd, timeout):
+    """Run a command and return its output. On a Mac: inside its own tmux, which belongs to the
+    signed-in desktop and so can read the Keychain (an ssh session cannot)."""
+    if not MAC:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).stdout
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    out = os.path.join(STATE, f"job-{os.urandom(4).hex()}")
+    line = " ".join("'" + c.replace("'", "'\\''") + "'" for c in cmd)
+    tmux("new-session", "-d", "-s", os.path.basename(out),
+         f"PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH; {line} > '{out}.part' 2>/dev/null; mv '{out}.part' '{out}'")
+    end = time.time() + timeout
+    try:
+        while time.time() < end:
+            if os.path.exists(out):
+                with open(out, encoding="utf-8") as f:
+                    return f.read()
+            time.sleep(0.3)
+        raise Refused("המחשב לא ענה בזמן.")
+    finally:
+        for p in (out, out + ".part"):
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def reset_time(text, zone):
+    """"Dec 29, 2:10pm" or "Jan 5, 2027, 4am", as Claude Code writes it -> seconds, or None."""
+    from zoneinfo import ZoneInfo
+    try:
+        now = datetime.datetime.now(ZoneInfo(zone))
+        for f in ("%b %d, %Y, %I:%M%p", "%b %d, %Y, %I%p", "%b %d, %I:%M%p", "%b %d, %I%p", "%I:%M%p", "%I%p"):
+            try:
+                t = datetime.datetime.strptime(text if "%Y" in f else "2000 " + text, f if "%Y" in f else "%Y " + f)
+            except ValueError:
+                continue
+            if "%b" not in f:
+                t = t.replace(year=now.year, month=now.month, day=now.day, tzinfo=now.tzinfo)
+                return int((t if t > now else t + datetime.timedelta(days=1)).timestamp())
+            if "%Y" not in f:
+                t = t.replace(year=now.year + (t.month < now.month - 6))
+            return int(t.replace(tzinfo=now.tzinfo).timestamp())
+    except (ValueError, KeyError, OSError):          # an unknown zone
+        pass
+    return None
+
+
+def limits_kept():
+    """What the account switcher last read for the active account: it reads every few minutes anyway."""
+    for d in (".local/share/claude-swap", ".claude-swap-backup"):
+        try:
+            with open(os.path.join(HOME, d, "sequence.json")) as f:
+                n = str(json.load(f)["activeAccountNumber"])
+            with open(os.path.join(HOME, d, "cache/usage.json")) as f:
+                x = json.load(f)["accounts"][n]
+            g, out = x["lastGood"], []
+            for kind, w in [("five", g.get("five_hour")), ("week", g.get("seven_day")), *(("model", w) for w in g.get("scoped") or [])]:
+                if w and w.get("pct") is not None:
+                    at = w.get("resets_at")
+                    out.append({"kind": kind, "name": w.get("name"), "pct": float(w["pct"]),
+                                "at": int(datetime.datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()) if at else None})
+            if out:
+                return {"read": int(x["fetchedAt"]), "windows": out}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None
+
+
+def limits_asked():
+    """Without the switcher: Claude Code's own /usage. It uses no tokens and starts no conversation."""
+    out = run_gui([shutil.which("claude", path=os.path.join(HOME, ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")) or "claude",
+                   "-p", "/usage", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""], 45)
+    return {"read": int(time.time()), "windows": [
+        {"kind": "five" if w == "Current session" else "week" if name == "all models" else "model", "name": name if name and name != "all models" else None,
+         "pct": float(pct), "at": reset_time(at, zone) if at else None} for w, name, pct, at, zone in LINE.findall(out)]}
+
+
+def limits():
+    r = limits_kept()
+    if not r:
+        with lock_of("limits"):
+            if not LIM["r"] or time.time() - LIM["t"] > ACC_KEEP_S:
+                try:
+                    LIM["r"] = limits_asked()
+                except (OSError, subprocess.SubprocessError, Refused):
+                    LIM["r"] = {"read": int(time.time()), "windows": []}
+                LIM["t"] = time.time()
+            r = LIM["r"]
+    for w in r["windows"]:
+        if w["at"] and w["at"] < time.time():          # it has been reset since it was read
+            w.update(pct=0.0, at=None)
+    return r
+
+
+def window_of(model):
+    """The context window of a model. From 4.6 on it is 1M, except in the small models of version 4."""
+    m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-|\[|$)", model or "")
+    return None if not m else 1000000 if (int(m[2]), int(m[3] or 0)) >= (4, 6) or "[1m]" in model or int(m[2]) >= 5 else 200000
+
+
+def context_of(sid):
+    """How many tokens the last request of the conversation held. Unknown right after the conversation was shortened."""
+    p = coord.transcript(sid) if sid else None
+    if not p:
+        return None
+    size = os.path.getsize(p)
+    for back in (1 << 20, 16 << 20):
+        with open(p, "rb") as f:
+            f.seek(max(0, size - back))
+            rows = f.read().split(b"\n")
+        for line in reversed(rows):
+            if b'"compact_boundary"' in line:
+                try:
+                    if json.loads(line).get("subtype") == "compact_boundary":
+                        return None
+                except (ValueError, AttributeError):
+                    pass
+            if b'"usage"' not in line or b'"assistant"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+                g, model = d["message"]["usage"], str(d["message"].get("model"))
+                if d.get("type") != "assistant" or d.get("isSidechain") or not model.startswith("claude-"):
+                    continue
+                n = sum(int(g.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            w = window_of(model)
+            return {"used": n, "size": w, "pct": min(100.0, round(100 * n / w, 1)) if w else None, "model": label_of(model) or model}
+        if back >= size:
+            break
+    return None
+
+
+def m_limits(a):
+    s = find(a["key"])
+    if s.get("kind", "claude") != "claude":
+        raise Refused("הפעולה לא נתמכת בסשן הזה.")
+    try:
+        ctx = context_of(s["sid"])
+    except OSError:
+        ctx = None
+    return {**limits(), "context": ctx}
 
 
 # ---- connections: install, sign in, sign out ----------------------------------------------------------

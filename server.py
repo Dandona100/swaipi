@@ -18,22 +18,16 @@ session name.
 """
 import asyncio
 import base64
-import codecs
-import datetime
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
-import shutil
 import socket
 import ssl
 import sys
-import tempfile
 import time
-import zipfile
-import zlib
 from types import SimpleNamespace
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -60,11 +54,11 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.15.0"
-ACTIONS = {"review_scopes", "send", "now", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
+VERSION = "0.16.0"
+ACTIONS = {"review_scopes", "send", "now", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
-SLOW = {"usage": 120, "usage_all": 400, "model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
+SLOW = {"limits": 60, "usage": 120, "usage_all": 400, "model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
 
 
 def log(*a):
@@ -1047,524 +1041,7 @@ async def software():
         for t, x in (r["r"] if r["ok"] else {}).items()]} for a, r in zip(AGENTS.values(), got)]}}
 
 
-# ---- API keys: kept in keys.json here, used here, never sent to a page or to another machine ---------------
-
-PROVIDERS = {"anthropic": ("https://api.anthropic.com/v1", r"^claude-"),
-             "openai": ("https://api.openai.com/v1", r"^(gpt-|o\d|chatgpt)(?!.*(audio|realtime|image|transcribe|tts|search|embedding|instruct))"),
-             "xai": ("https://api.x.ai/v1", r"^grok-(?!.*(image|video|imagine))")}
-API = load("keys.json", {})          # provider -> {key, end, models, at}
-
-
-def key_head(p, key):
-    return {"x-api-key": key, "anthropic-version": "2023-06-01"} if p == "anthropic" else {"Authorization": "Bearer " + key}
-
-
-async def key_set(a):
-    """Try the key (listing models costs nothing), then keep it."""
-    p, key = a["p"], str(a["key"]).strip()
-    if p not in PROVIDERS or not re.fullmatch(r"[\x21-\x7e]{20,400}", key):
-        return {"ok": False, "err": "המפתח לא תקין."}
-    base, keep = PROVIDERS[p]
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=25)) as s, \
-                s.get(base + "/models" + ("?limit=100" if p == "anthropic" else ""), headers=key_head(p, key), allow_redirects=False) as r:
-            if r.status in (400, 401, 403):
-                return {"ok": False, "err": "הספק לא מקבל את המפתח הזה."}
-            if r.status != 200:
-                return {"ok": False, "err": "הספק לא ענה כרגע. המפתח לא נשמר."}
-            data = (await r.json())["data"]
-    except Exception as e:
-        log("key check:", type(e).__name__)
-        return {"ok": False, "err": "הספק לא ענה כרגע. המפתח לא נשמר."}
-    models = [str(m["id"])[:80] for m in sorted(data, key=lambda m: str(m.get("created_at") or m.get("created") or ""), reverse=True)
-              if re.match(keep, str(m["id"]))][:40]
-    API[p] = {"key": key, "end": key[-4:], "models": models, "at": int(time.time())}
-    save("keys.json", API)
-    return await key_list({})
-
-
-async def key_del(a):
-    API.pop(a["p"], None)
-    save("keys.json", API)
-    return await key_list({})
-
-
-async def key_list(a):
-    return {"ok": True, "r": {p: ({"end": API[p]["end"], "models": API[p]["models"], "at": API[p]["at"]} if p in API else None) for p in PROVIDERS}}
-
-
-# ---- plain chat ---------------------------------------------------------------------------------------------
-
-CHATS = os.path.join(DIR, "chats")
-CHAT_BUSY = set()
-SUBSCRIPTION = {"claude": ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-haiku-5-5"], "codex": []}
-
-
-def chat_file(cid):
-    if not re.fullmatch(r"[0-9a-f]{16}", str(cid)):
-        raise ValueError("bad id")
-    return os.path.join("chats", cid + ".json")
-
-
-CHAT_HEADS = {}          # file -> (changed, size, its line in the list), so that thousands of chats are not read again each time
-CHAT_SHOW = 3000
-
-
-def chat_heads(q=""):
-    """The list of chats, newest first; q: only those that hold all of these words, in the title or in a message."""
-    out, words, there = [], q.lower().split()[:8], set()
-    for e in os.scandir(CHATS) if os.path.isdir(CHATS) else []:
-        if not re.fullmatch(r"[0-9a-f]{16}\.json", e.name):
-            continue
-        there.add(e.name)
-        try:
-            st, c = e.stat(), None
-            hit = CHAT_HEADS.get(e.name)
-            if words or not hit or hit[:2] != (st.st_mtime_ns, st.st_size):
-                c = load("chats/" + e.name, None)
-                hit = CHAT_HEADS[e.name] = (st.st_mtime_ns, st.st_size, {"id": c["id"], "title": c["title"], "at": c["at"], "from": c.get("from")})
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if words:
-            text = "\n".join([c["title"], *(m["content"] for m in c["msgs"])]).lower()
-            if not all(w in text for w in words):
-                continue
-        out.append(hit[2])
-    if not words:
-        for f in [f for f in CHAT_HEADS if f not in there]:
-            CHAT_HEADS.pop(f, None)
-    return sorted(out, key=lambda c: -c["at"])[:CHAT_SHOW]
-
-
-async def chat_list(a):
-    heads = await asyncio.to_thread(chat_heads, str(a.get("q") or "")[:200])
-    out = [{**h, "busy": h["id"] in CHAT_BUSY, "project": GROUPS["in"].get("chat:" + h["id"])} for h in heads]
-    return {"ok": True, "r": {"chats": out, "projects": projects_now(), "keys": (await key_list({}))["r"], "subs": SUBSCRIPTION}}
-
-
-async def chat_open(a):
-    c = load(chat_file(a["id"]), None)
-    return {"ok": True, "r": dict(c, busy=c["id"] in CHAT_BUSY)} if c else {"ok": False, "err": "השיחה לא נמצאה ברשימה."}
-
-
-async def chat_del(a):
-    p = os.path.join(DIR, chat_file(a["id"]))
-    if a["id"] in CHAT_BUSY:
-        return {"ok": False, "err": "השיחה עוד מחכה לתשובה."}
-    c = load(chat_file(a["id"]), None)
-    if c:
-        os.remove(p)
-        kinds = load("chatfiles.json", {})
-        for f in [f for m in c["msgs"] for f in m.get("files", [])]:
-            if kinds.pop(f["id"], None) and os.path.exists(file_path(f["id"])):
-                os.remove(file_path(f["id"]))
-        save("chatfiles.json", kinds)
-        if GROUPS["in"].pop("chat:" + c["id"], None):
-            save("groups.json", GROUPS)
-    return {"ok": True, "r": {}}
-
-
-# ---- files in a plain chat: kept here beside the chats, given to a model only with the message they belong to ------
-
-CHAT_FILES = os.path.join(DIR, "chatfiles")
-IMAGE = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-FILES_PER_REPLY = 12 << 20
-
-
-def file_path(fid):
-    if not re.fullmatch(r"[0-9a-f]{32}", str(fid)):
-        raise ValueError("bad id")
-    return os.path.join(CHAT_FILES, fid)
-
-
-def kind_of(name, data):
-    """image / pdf / text by what the bytes are, not only by the name; None: nothing a model can read."""
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "image/png"
-    if data[:3] == b"\xff\xd8\xff":
-        return "image/jpeg"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return "image/gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    if data[:5] == b"%PDF-":
-        return "application/pdf"
-    try:
-        return "text/plain" if b"\0" not in data and data.decode() is not None and len(data) <= 400_000 else None
-    except UnicodeDecodeError:
-        return None
-
-
-async def chat_upload(a):
-    data = base64.b64decode(a["data"], validate=True)
-    name = re.sub(r"[\x00-\x1f/\\\\<>\"]", "_", str(a["name"]))[-100:] or "file"
-    if len(data) > MAX_FILE:
-        return {"ok": False, "err": "הקובץ גדול מדי. אפשר לצרף עד 10MB."}
-    kind = kind_of(name, data)
-    if not kind:
-        return {"ok": False, "err": "בצ'אט אפשר לצרף תמונות, PDF וקובצי טקסט."}
-    os.makedirs(CHAT_FILES, mode=0o700, exist_ok=True)
-    fid = secrets.token_hex(16)
-    with os.fdopen(os.open(file_path(fid), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-        f.write(data)
-    save_kind = load("chatfiles.json", {})
-    save_kind[fid] = {"name": name, "type": kind, "at": int(time.time())}
-    save("chatfiles.json", save_kind)
-    return {"ok": True, "r": {"path": fid, "name": name, "type": kind}}
-
-
-async def chat_image(req):
-    """An attached picture, for the page. Only real pictures: anything else could be opened as a document."""
-    if not login_of(req):
-        return bad("צריך להיכנס.", 401)
-    fid = req.match_info["fid"]
-    f = load("chatfiles.json", {}).get(fid)
-    if not f or f["type"] not in IMAGE.values():
-        return web.Response(status=404)
-    with open(file_path(fid), "rb") as h:
-        return web.Response(body=h.read(), content_type=f["type"])
-
-
-def with_files(msgs):
-    """The messages with the bytes of their files, newest first until the limit; older files are only named."""
-    left, out = FILES_PER_REPLY, []
-    for m in reversed(msgs):
-        got, names = [], []
-        for f in m.get("files", []):
-            try:
-                size = os.path.getsize(file_path(f["id"]))
-            except OSError:
-                size = left + 1
-            if size <= left:
-                left -= size
-                with open(file_path(f["id"]), "rb") as h:
-                    got.append({**f, "data": h.read()})
-            else:
-                names.append(f["name"])
-        text = m["content"] + "".join(f"\n[earlier attachment, not included: {n}]" for n in names)
-        text += "".join(f"\n\n<file name={json.dumps(f['name'], ensure_ascii=False)}>\n{f['data'].decode()}\n</file>" for f in got if f["type"] == "text/plain")
-        out.insert(0, {"role": m["role"], "content": text, "files": [f for f in got if f["type"] != "text/plain"]})
-    return out
-
-
-def for_api(p, msgs):
-    out = []
-    for m in msgs:
-        if not m["files"]:
-            out.append({"role": m["role"], "content": m["content"]})
-            continue
-        parts = []
-        for f in m["files"]:
-            b = base64.b64encode(f["data"]).decode()
-            if p == "anthropic":
-                parts.append({"type": "image" if f["type"] in IMAGE.values() else "document", "source": {"type": "base64", "media_type": f["type"], "data": b}})
-            elif f["type"] in IMAGE.values():
-                parts.append({"type": "input_image", "image_url": f"data:{f['type']};base64,{b}"})
-            else:
-                raise RuntimeError("קובצי PDF נתמכים כרגע רק עם Claude.")
-        out.append({"role": m["role"], "content": parts + [{"type": "text" if p == "anthropic" else "input_text", "text": m["content"] or "-"}]})
-    return out
-
-
-async def api_reply(p, model, msgs):
-    msgs = for_api(p, msgs)
-    key = API[p]["key"]
-    if p == "anthropic":
-        import anthropic
-        try:
-            async with anthropic.AsyncAnthropic(api_key=key, timeout=600, max_retries=2) as cl:
-                async with cl.messages.stream(model=model, max_tokens=16000, messages=msgs) as s:
-                    m = await s.get_final_message()
-        except anthropic.AuthenticationError:
-            raise RuntimeError("הספק לא מקבל את המפתח הזה.")
-        except anthropic.RateLimitError:
-            raise RuntimeError("הגעת למגבלה אצל הספק. כדאי לנסות מאוחר יותר.")
-        except anthropic.APIError as e:
-            log("anthropic:", type(e).__name__)
-            raise RuntimeError("הספק החזיר שגיאה.")
-        if m.stop_reason == "refusal":
-            raise RuntimeError("המודל סירב לענות על הבקשה הזו.")
-        return "".join(b.text for b in m.content if b.type == "text")
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=600)) as s, s.post(
-                PROVIDERS[p][0] + "/responses", headers=key_head(p, key), json={"model": model, "input": msgs, "store": False}, allow_redirects=False) as r:
-            d = await r.json()
-            if r.status != 200:
-                log(p, r.status)
-                raise RuntimeError({401: "הספק לא מקבל את המפתח הזה.", 403: "הספק לא מקבל את המפתח הזה.",
-                                    429: "הגעת למגבלה אצל הספק. כדאי לנסות מאוחר יותר."}.get(r.status, "הספק החזיר שגיאה."))
-    except RuntimeError:
-        raise
-    except Exception as e:
-        log(p, type(e).__name__)
-        raise RuntimeError("הספק לא ענה.")
-    return "".join(c.get("text", "") for o in d.get("output", []) if o.get("type") == "message" for c in o.get("content", []) if c.get("type") == "output_text")
-
-
-async def sub_reply(who, model, msgs, lang):
-    ups = [a for a in AGENTS.values() if a.proc]
-    for a in ups:
-        r = await a.call("review_ready" if who == "codex" else "conn", {}, 90)
-        if r["ok"] and r["r"]["ok" if who == "codex" else "claude"]:
-            break
-    else:
-        raise RuntimeError("Codex לא מחובר באף מחשב." if who == "codex" else "Claude לא מחובר באף מחשב.")
-    files, seen = [], set()
-    for m in msgs:
-        for f in m["files"]:
-            if who == "codex" and f["type"] not in IMAGE.values():
-                raise RuntimeError("קובצי PDF נתמכים כרגע רק עם Claude.")
-            name = f["name"] if f["name"] not in seen else f"{len(files)}-{f['name']}"
-            seen.add(name)
-            files.append({"name": name, "data": base64.b64encode(f["data"]).decode()})
-            m["content"] += f"\n[attached file: {name}]"
-    told, size = [], 0
-    for m in reversed(msgs):          # the newest messages that fit
-        size += len(m["content"])
-        if size > 150000 and told:
-            break
-        told.insert(0, f"<{m['role']}>\n{m['content']}\n</{m['role']}>")
-    r = await a.call("say", {"id": secrets.token_hex(6), "who": who, "model": model, "files": files, "text":
-                             "This is a plain chat with a person. " + ("The files they attached are in the current folder; look at them before you reply. " if files and who == "claude" else "The images they attached are included. " if files else "You have no tools or files here. ") + "Reply to the last user message, in the "
-                             "language it is written in, in Markdown. Put the reply in \"reply\".\n\n" + "\n".join(told)}, 660)
-    if not r["ok"]:
-        raise RuntimeError(r["err"])
-    return r["r"]["reply"]
-
-
-async def chat_send(a):
-    text, who, model = str(a["text"]).strip(), a["who"], str(a.get("model") or "")
-    kinds, ids = load("chatfiles.json", {}), [str(x) for x in a.get("files") or []][:8]
-    if not text and not ids or len(text) > 200000 or any(i not in kinds for i in ids):
-        return {"ok": False, "err": "הבקשה לא תקינה."}
-    files = [{"id": i, "name": kinds[i]["name"], "type": kinds[i]["type"]} for i in ids]
-    if not (who == "codex" or who == "claude" and model in SUBSCRIPTION["claude"] or who in API and model in API[who]["models"]):
-        return {"ok": False, "err": "אין מודל כזה."}
-    os.makedirs(CHATS, mode=0o700, exist_ok=True)
-    now = int(time.time())
-    c = load(chat_file(a["id"]), None) if a.get("id") else None
-    c = c or {"id": secrets.token_hex(8), "title": (text.split("\n")[0] or files[0]["name"])[:60], "at": now, "msgs": []}
-    if c["id"] in CHAT_BUSY:
-        return {"ok": False, "err": "השיחה עוד מחכה לתשובה."}
-    if len(c["msgs"]) > (c.get("n") or 0) and c["msgs"][-1]["role"] == "user":          # the last one got no answer: this replaces it
-        c["msgs"].pop()
-    c["msgs"].append({"role": "user", "content": text, "at": now, **({"files": files} if files else {})})
-    c.update(at=now, who=who, model=model)
-    save(chat_file(c["id"]), c)
-    CHAT_BUSY.add(c["id"])
-
-    async def work():
-        try:
-            msgs = with_files(c["msgs"])
-            t = await (api_reply(who, model, msgs) if who in API else sub_reply(who, model, msgs, None))
-            if not t.strip():
-                raise RuntimeError("המודל לא החזיר תשובה.")
-            c["msgs"].append({"role": "assistant", "content": t, "at": int(time.time()), "by": model or who})
-            c["err"] = None
-        except RuntimeError as e:
-            c["err"] = str(e)
-        finally:
-            CHAT_BUSY.discard(c["id"])
-            save(chat_file(c["id"]), c)
-    t = asyncio.create_task(work())          # goes on if the page is closed
-    REVIEW_JOBS.add(t)
-    t.add_done_callback(REVIEW_JOBS.discard)
-    return {"ok": True, "r": {"id": c["id"]}}
-
-
-# ---- the history of the regular Claude app ----------------------------------------------------------------------
-# From the data export that the person asks for in Claude (Settings > Privacy) and downloads. Nothing is read from
-# claude.ai. The file is not trusted: only conversations.json is read out of the zip, as a stream, one conversation at
-# a time and up to a limit; nothing is unpacked to the disk and no name from the file becomes a path.
-
-IMPORT_ZIP, IMPORT_JSON, IMPORT_ONE, IMPORT_CHATS = 1 << 30, 1 << 30, 16 << 20, 20000
-IMPORT_ON = asyncio.Lock()
-
-
-class BadExport(Exception):
-    pass
-
-
-def each_in(f):
-    """The items of one long JSON list, without holding the list. An item that is too long ends the reading."""
-    dec, utf, buf, pos, done, total = json.JSONDecoder(), codecs.getincrementaldecoder("utf-8-sig")("replace"), "", 0, False, 0
-
-    def more(want):
-        nonlocal buf, pos, done, total
-        buf, pos = buf[pos:], 0
-        while len(buf) < want and not done:
-            b = f.read(1 << 20)
-            total += len(b)
-            if total > IMPORT_JSON:
-                raise BadExport("הקובץ גדול מדי.")
-            done = not b
-            buf += utf.decode(b, final=done)
-
-    def skip():
-        nonlocal pos
-        while True:
-            while pos < len(buf) and buf[pos] in " \t\r\n,":
-                pos += 1
-            if pos < len(buf) or done:
-                return
-            more(1)
-    more(1 << 16)
-    skip()
-    if buf[pos:pos + 1] != "[":
-        raise BadExport("זה לא קובץ ייצוא של Claude.")
-    pos += 1
-    while True:
-        skip()
-        if pos >= len(buf) or buf[pos] == "]":
-            return
-        want = 1 << 18
-        while True:
-            try:
-                item, pos = dec.raw_decode(buf, pos)
-                break
-            except (ValueError, RecursionError):
-                if done or len(buf) - pos > IMPORT_ONE:
-                    raise BadExport("הקובץ פגום או לא שלם.")
-                want = max(want, 2 * (len(buf) - pos))
-                more(want)
-        yield item
-
-
-def when(t):
-    try:
-        return int(datetime.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp())
-    except (ValueError, OverflowError):
-        return None
-
-
-def imported(d):
-    """One exported conversation -> (id, title, time, messages with the text files that came with them), or None."""
-    if not isinstance(d, dict) or not isinstance(d.get("uuid"), str) or not isinstance(d.get("chat_messages"), list):
-        return None
-    msgs, last = [], when(d.get("updated_at")) or when(d.get("created_at")) or 0
-    for m in d["chat_messages"][:5000]:
-        if not isinstance(m, dict) or m.get("sender") not in ("human", "assistant"):
-            continue
-        parts = m.get("content") if isinstance(m.get("content"), list) else []
-        text = "\n\n".join(p["text"] for p in parts if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"].strip())
-        text = (text or (m["text"] if isinstance(m.get("text"), str) else "")).strip()[:400_000]
-        files, names = [], []
-        for k in ("attachments", "files", "files_v2"):
-            for f in m.get(k) if isinstance(m.get(k), list) else []:
-                if not isinstance(f, dict):
-                    continue
-                name = re.sub(r"[\x00-\x1f/\\\\<>\"]", "_", str(f.get("file_name") or ""))[-100:]
-                body = f.get("extracted_content")
-                if name and isinstance(body, str) and 0 < len(body.encode("utf-8", "replace")) <= 400_000 and len(files) < 8:
-                    files.append((name, body.encode("utf-8", "replace")))
-                elif name and name not in names:
-                    names.append(name)
-        text += "".join(f"\n[{n}]" for n in names if n not in [x for x, _ in files])          # the export holds only the name
-        if text.strip() or files:
-            msgs.append(({"role": "user" if m["sender"] == "human" else "assistant", "content": text.strip(), "at": when(m.get("created_at")) or last,
-                          **({"by": "Claude"} if m["sender"] == "assistant" else {})}, files))
-    if not msgs:
-        return None
-    title = str(d.get("name") or "").strip() or msgs[0][0]["content"].split("\n")[0] or msgs[0][1][0][0]
-    return hashlib.sha256(("claude.ai " + d["uuid"]).encode()).hexdigest()[:16], title[:60], last, msgs
-
-
-def import_file(path):
-    """Runs in a thread. A second import of the same chats adds only what is new, and never touches one that went on here."""
-    out, kinds = {"new": 0, "more": 0, "same": 0, "kept": 0, "empty": 0}, load("chatfiles.json", {})
-    os.makedirs(CHATS, mode=0o700, exist_ok=True)
-    os.makedirs(CHAT_FILES, mode=0o700, exist_ok=True)
-    added, gone = {}, set()
-
-    def one(d):
-        got = imported(d)
-        if not got:
-            out["empty"] += 1
-            return
-        cid, title, at, msgs = got
-        old = load(chat_file(cid), None)
-        if old:
-            if cid in CHAT_BUSY or len(old["msgs"]) > old.get("n", 0):
-                out["kept"] += 1
-                return
-            if len(msgs) == len(old["msgs"]) and at <= old["at"]:
-                out["same"] += 1
-                return
-            gone.update(f["id"] for m in old["msgs"] for f in m.get("files", []))
-        keep = []
-        for m, files in msgs:
-            for name, body in files:
-                fid = secrets.token_hex(16)
-                with os.fdopen(os.open(file_path(fid), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as h:
-                    h.write(body)
-                added[fid] = {"name": name, "type": "text/plain", "at": int(time.time())}
-                m.setdefault("files", []).append({"id": fid, "name": name, "type": "text/plain"})
-            keep.append(m)
-        save(chat_file(cid), {"id": cid, "title": title, "at": at, "msgs": keep, "from": "claude", "n": len(keep)})
-        out["more" if old else "new"] += 1
-
-    def run(f):
-        for n, d in enumerate(each_in(f)):
-            if n >= IMPORT_CHATS:
-                raise BadExport("יש בקובץ יותר מדי שיחות.")
-            one(d)
-    try:
-        if zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path) as z:
-                inside = [i for i in z.infolist() if i.filename.replace("\\", "/").rsplit("/", 1)[-1] == "conversations.json" and not i.is_dir()]
-                if not inside:
-                    raise BadExport("אין בקובץ הזה שיחות של Claude.")
-                for i in inside[:3]:
-                    if i.flag_bits & 1 or i.file_size > IMPORT_JSON:
-                        raise BadExport("הקובץ גדול מדי." if not i.flag_bits & 1 else "הקובץ נעול בסיסמה.")
-                    with z.open(i) as f:
-                        run(f)
-        else:
-            with open(path, "rb") as f:
-                run(f)
-    except (zipfile.BadZipFile, zlib.error, NotImplementedError, EOFError):
-        raise BadExport("הקובץ פגום או לא שלם.")
-    finally:          # what was read before a fault stays, whole
-        kinds = load("chatfiles.json", {})
-        for f in gone:
-            if kinds.pop(f, None) and os.path.exists(file_path(f)):
-                os.remove(file_path(f))
-        kinds.update(added)
-        if added or gone:
-            save("chatfiles.json", kinds)
-    return out
-
-
-async def chat_import(req):
-    """The export file as the body of the request."""
-    if not login_of(req):
-        return bad("צריך להיכנס.", 401)
-    if (req.content_length or 0) > IMPORT_ZIP:
-        return bad("הקובץ גדול מדי.", 413)
-    if IMPORT_ON.locked():
-        return bad("ייבוא אחר עוד רץ.", 409)
-    async with IMPORT_ON:
-        if shutil.disk_usage(DIR).free < 3 * (req.content_length or 0) + (2 << 30):
-            return bad("אין מספיק מקום פנוי בשרת.", 507)
-        with tempfile.TemporaryDirectory(prefix="import-", dir=DIR) as t:
-            p, size = os.path.join(t, "in"), 0
-            with open(p, "wb") as f:
-                async for b in req.content.iter_chunked(1 << 18):
-                    size += len(b)
-                    if size > IMPORT_ZIP:
-                        return bad("הקובץ גדול מדי.", 413)
-                    await asyncio.to_thread(f.write, b)
-            try:
-                r = await asyncio.to_thread(import_file, p)
-            except BadExport as e:
-                return bad(str(e))
-    log(req["node"][1], "import", *(f"{k}={v}" for k, v in r.items()))
-    return web.json_response(r)
-
-
-CHAT_DO = {"key_set": key_set, "key_del": key_del, "key_list": key_list, "chat_list": chat_list, "chat_open": chat_open,
-           "chat_del": chat_del, "chat_send": chat_send, "chat_upload": chat_upload, "prefs": lambda a: prefs(a)}
-
+# ---- computers that join by themselves ------------------------------------------------------------------------
 
 class Joined(Agent):
     """A computer that calls in by itself (agent.py link) instead of being started from here."""
@@ -1687,7 +1164,7 @@ PREFS = load("prefs.json", {})
 
 async def prefs(a):
     for k, v in (a.get("set") or {}).items():
-        if k in ("lang", "autoSplit", "talkWith") and isinstance(v, (str, bool)) and len(str(v)) < 120:
+        if k in ("lang", "autoSplit") and isinstance(v, (str, bool)) and len(str(v)) < 120:
             PREFS[k] = v
     if a.get("set"):
         save("prefs.json", PREFS)
@@ -1701,7 +1178,7 @@ CLIENTS = set()
 
 # ---- projects and parents: only how the lists are arranged. Nothing here sends, moves or restarts a session ----
 # names: project id -> name. A project someone made is "p-...". A folder is a project by itself, "dir:~/work/x", and is
-# listed here only when it was given another name. in: "host/key" or "chat:ID" -> project. parent: key -> key, one computer.
+# listed here only when it was given another name. in: "host/key" -> project. parent: key -> key, one computer.
 
 def folder_of(s):
     return "dir:" + (s.get("cwd") or "~").rstrip("/")
@@ -1756,16 +1233,10 @@ async def group_do(m, a, host):
         for k in [k for k, v in of.items() if v == pid]:
             del of[k]
     elif m == "proj_put":
-        if a.get("chat"):
-            place = "chat:" + os.path.basename(chat_file(a["chat"]))[:16]
-            if not os.path.exists(os.path.join(DIR, chat_file(a["chat"]))):
-                return {"ok": False, "err": "השיחה לא נמצאה ברשימה."}
-            own = None
-        else:
-            s = next((s for s in (AGENTS[host].sessions if host in AGENTS else None) or [] if s["key"] == a.get("key")), None)
-            if not s:
-                return {"ok": False, "err": "הסשן לא נמצא."}
-            place, own = f"{host}/{s['key']}", folder_of(s)
+        s = next((s for s in (AGENTS[host].sessions if host in AGENTS else None) or [] if s["key"] == a.get("key")), None)
+        if not s:
+            return {"ok": False, "err": "הסשן לא נמצא."}
+        place, own = f"{host}/{s['key']}", folder_of(s)
         if pid and pid not in known:
             return {"ok": False, "err": "הפרויקט לא נמצא."}
         of.pop(place, None)
@@ -1930,7 +1401,7 @@ async def push_do(d, a, c):
 # secure chip and registered only from a signed-in app. Each request is signed whole, is good for two minutes and once,
 # must come from the same phone on the network, and can do only what is listed here.
 
-QUICK_DO = {"look", "read", "answer", "send", "stop", "chat_send", "chat_open"}
+QUICK_DO = {"look", "read", "answer", "send", "stop"}
 QUICK_SEEN = {}          # signature -> time
 
 
@@ -1963,8 +1434,6 @@ async def quick(req):
 
 
 async def quick_do(m, a, c):
-    if m in ("chat_send", "chat_open"):
-        return await act(c, {"m": m, "a": a})
     if m == "look" or not any(x.sessions for x in AGENTS.values()):
         await look_all(4)
     if m == "look":
@@ -2090,11 +1559,8 @@ async def act(c, d):
         return await push_do(d, a, c)
     if m in ("join_new", "join_del"):
         return await join_do(d, a, node)
-    if m in CHAT_DO:
-        r = await CHAT_DO[m](a)
-        if m in ("key_set", "key_del", "chat_del"):
-            log(node[1], m, str(a.get("p") or "")[:20])
-        return r
+    if m == "prefs":
+        return await prefs(a)
     if m in ("split_start", "split_go", "split_part", "split_close") and d.get("host") in AGENTS:
         return await split_do(d, a, node)
     if m in ("review_start", "review_close") and d.get("host") in AGENTS:
@@ -2103,7 +1569,7 @@ async def act(c, d):
         return {"ok": False, "err": "פעולה לא מוכרת."}
     if m == "upload" and len(a.get("data", "")) > MAX_FILE * 4 // 3 + 4:
         return {"ok": False, "err": "הקובץ גדול מדי. אפשר לצרף עד 10MB."}
-    if m not in ("keys", "folders", "agents", "conn", "login_state", "usage", "usage_all"):
+    if m not in ("keys", "folders", "agents", "conn", "login_state", "limits", "usage", "usage_all"):
         log(node[1], m, d["host"], str(a.get("key") or a.get("do") or a.get("tool") or a.get("name") or "")[:60].replace("\n", " "))
     r = await AGENTS[d["host"]].call(m, a, SLOW.get(m, 30))
     c.kick.set()
@@ -2245,7 +1711,7 @@ async def main():
         web.get("/app.css", page("app.css", "text/css")),
         web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
         *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
-        web.get("/ws", ws), web.post("/api/import", chat_import), web.get("/chatfile/{fid}", chat_image), web.get("/api/me", me), web.post("/api/logout", logout),
+        web.get("/ws", ws), web.get("/api/me", me), web.post("/api/logout", logout),
         web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
         web.post("/api/open", open_door), web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
         web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),

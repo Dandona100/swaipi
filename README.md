@@ -12,9 +12,7 @@ A private site and iPhone app for the Claude Code, Codex and Grok Build sessions
 - **Split a task.** One model plans, another looks for risks, and you get one answer and a list of what they disagreed on.
 - **Code Review.** Codex checks what Claude wrote, and one click sends the findings back to be fixed.
 - **Running agents.** Which model, on which computer, for how long.
-- **Chat** through a subscription or an API key, switching models mid-conversation.
-- **Your Claude app chats:** import the data export file, search it, and go on from any chat.
-- **Usage** of each session: tokens by model and by day.
+- **Limits and usage.** How much of the 5-hour and weekly limits is used, how full the context is, and tokens by model and by day.
 - **On the iPhone:** Siri, a widget, dictation that detects the language, and approving from the notification.
 
 | | |
@@ -47,9 +45,8 @@ Whoever gets in can do anything your sessions can.
 
 - Only devices of your own Tailscale user can reach it. Do not put it behind a public proxy or Tailscale Funnel.
 - The phone signs in with Face ID and a key that never leaves its secure chip.
-- Siri, the widget and notification buttons use a second key, which can only read, answer, write, stop and chat.
+- Siri, the widget and notification buttons use a second key, which can only read, answer, write and stop.
 - Helpers in split tasks and reviews cannot change files. What looks like a secret is held back from Codex, but the check can miss.
-- API keys are kept in a file on the server that only your user can read.
 
 ## Accounts
 
