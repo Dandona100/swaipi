@@ -491,15 +491,18 @@ def to_items(d):
     return out
 
 
+INNER = re.compile(r"\s*<(?:task-notification|cross-session-message|agent-message|artifact-|system-reminder|command-|local-command|bash-)")
+
+
 class Chat:
     """The end of one conversation file, followed as it grows."""
     MAX_BACK = 64 << 20
 
     def __init__(self, path):
-        self.path, self.items, self.pos, self.model, self.queue = path, [], 0, None, []
+        self.path, self.items, self.pos, self.model, self.queue, self.hidden = path, [], 0, None, [], 0
         size, back = os.path.getsize(path), 4 << 20
         while True:
-            self.items, self.model, self.queue = [], None, []
+            self.items, self.model, self.queue, self.hidden = [], None, [], 0
             with open(path, "rb") as f:
                 f.seek(max(0, size - back))
                 if size > back:
@@ -531,6 +534,7 @@ class Chat:
                 if d.get("type") == "queue-operation":
                     self.queued(d)
                     continue
+                self.reached(d)
                 if d.get("type") == "assistant" and not d.get("isSidechain"):
                     lb = label_of((d.get("message") or {}).get("model"))
                     if lb:
@@ -543,19 +547,53 @@ class Chat:
         self.items = self.items[-600:]
 
     def queued(self, d):
-        """Messages that wait until Claude is free to read them. Those sent from Claude's own apps come without their text."""
-        op, t, q = d.get("operation"), d.get("content"), self.queue
+        """The person's messages that wait until Claude is free to read them. What programs and other sessions send
+        is not counted, and what Claude's own apps send comes without its text. A dequeue does not say which
+        message was taken: reached() learns it from the message itself."""
+        op, t = d.get("operation"), d.get("content")
         if op == "enqueue":
-            q.append(t if isinstance(t, str) else None)
-        elif op == "dequeue" and q:
-            q.pop(0)
-        elif op == "remove" and q:
-            q.remove(t if t in q else None if None in q else q[0])
+            if not isinstance(t, str):
+                self.hidden += 1
+            elif t.strip() and not INNER.match(t):
+                self.queue.append(t)
+        elif op == "remove":
+            if isinstance(t, str):
+                self.taken(t)
+            elif self.hidden:
+                self.hidden -= 1
+            elif self.queue:
+                self.queue.pop(0)
         elif op == "popAll":
-            q.clear()
+            self.queue, self.hidden = [], 0
+
+    def taken(self, t):
+        """Messages are read in order, so whatever was waiting before this one has been read too."""
+        if t in self.queue:
+            del self.queue[:self.queue.index(t) + 1]
+            return True
+        return False
+
+    def reached(self, d):
+        if not self.queue or d.get("isSidechain") or d.get("isMeta"):
+            return
+        q = d.get("attachment")
+        if d.get("type") == "attachment" and isinstance(q, dict) and q.get("type") == "queued_command":
+            t = q.get("prompt")
+        elif d.get("type") == "user":
+            t = (d.get("message") or {}).get("content")
+        else:
+            return
+        if isinstance(t, list):
+            if any(isinstance(x, dict) and x.get("type") == "tool_result" for x in t):
+                return
+            t = "\n".join(str(x.get("text") or "") for x in t if isinstance(x, dict) and x.get("type") == "text")
+        if not isinstance(t, str) or not t.strip() or self.taken(t) or d["type"] != "user":
+            return
+        if not INNER.match(t) and not t.startswith("[Request interrupted"):          # a new turn began: nothing older still waits
+            self.queue = []
 
     def waiting(self):
-        return [PASTED.sub("", t).strip()[:4000] for t in self.queue if t and not t.startswith("<task-notification")][-20:]
+        return [PASTED.sub("", t).strip()[:4000] for t in self.queue][-20:]
 
 
 CHATS = {}
@@ -1182,7 +1220,8 @@ def m_usage_all(a):
 # ---- limits of the subscription, and how full the conversation is -----------------------------------------
 
 LIM = {"t": 0, "r": None}
-ACC_KEEP_S = 240          # the usage endpoint allows few requests an hour
+ACC_KEEP_S = 300          # the usage endpoint allows few requests an hour
+KEPT_S = 1200             # the switcher reads every 5-10 minutes; older than this means that it does not run
 LINE = re.compile(r"^(Current session|Current week \(([^)]+)\)): (\d+(?:\.\d+)?)% used(?:.*? resets (.+?) \(([^)]+)\))?", re.M)
 
 
@@ -1262,20 +1301,24 @@ def limits_asked():
 
 
 def limits():
-    r = limits_kept()
-    if not r:
-        with lock_of("limits"):
-            if not LIM["r"] or time.time() - LIM["t"] > ACC_KEEP_S:
-                try:
-                    LIM["r"] = limits_asked()
-                except (OSError, subprocess.SubprocessError, Refused):
-                    LIM["r"] = {"read": int(time.time()), "windows": []}
-                LIM["t"] = time.time()
-            r = LIM["r"]
-    for w in r["windows"]:
-        if w["at"] and w["at"] < time.time():          # it has been reset since it was read
-            w.update(pct=0.0, at=None)
-    return r
+    """A window that was reset after it was read says nothing about now: it is read again, never shown as 0."""
+    def current(r):
+        return bool(r and r["windows"]) and all(not w["at"] or w["at"] > time.time() for w in r["windows"])
+    kept = limits_kept()
+    if current(kept) and time.time() - kept["read"] < KEPT_S:
+        return kept
+    with lock_of("limits"):
+        r = LIM["r"]
+        if time.time() - LIM["t"] > (ACC_KEEP_S if current(r) else 60):
+            try:
+                r = limits_asked()
+            except (OSError, subprocess.SubprocessError, Refused):
+                r = None
+            LIM.update(r=r, t=time.time())
+    best = max((x for x in (kept, r) if x and x["windows"]), key=lambda x: x["read"], default=None)
+    if not best:
+        return {"read": int(time.time()), "windows": []}
+    return {**best, "windows": [w for w in best["windows"] if not w["at"] or w["at"] > time.time()]}
 
 
 def window_of(model):

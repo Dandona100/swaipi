@@ -75,7 +75,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.17.0"
+VERSION = "0.17.1"
 ACTIONS = {"review_scopes", "send", "now", "commands", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -242,7 +242,7 @@ async def gate(req, handler):
         node = await node_of(ip)
         if not node:
             log("refused", ip)
-            return web.Response(status=403, text="המחשב הזה לא מורשה להיכנס לאתר.")
+            return web.Response(status=403, text="המכשיר הזה לא מורשה להיכנס לאתר.")
         if req.headers.get("Host") != HOST:
             return web.Response(status=421, text="כתובת לא נכונה.")
         if (req.method not in ("GET", "HEAD") or req.path == "/ws") and req.headers.get("Origin") != ORIGIN:
@@ -457,7 +457,7 @@ async def enrol_finish(req):
 async def login_start(req):
     mine = [k for k in KEYS if k["node"] == req["node"][0] and k.get("kind") != "device"]
     if not mine:
-        return bad("המחשב הזה עוד לא נרשם.", 403)
+        return bad("המכשיר הזה עוד לא נרשם.", 403)
     o = generate_authentication_options(
         rp_id=at(req).name, user_verification=UserVerificationRequirement.REQUIRED,
         allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(k["id"])) for k in mine])
@@ -557,7 +557,7 @@ async def device_finish(req):
         device_key(k["key"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi login\n{at(req).origin}\n".encode() + c,
                                     ec.ECDSA(hashes.SHA256()))
     except StopIteration:
-        return bad("המחשב הזה עוד לא נרשם.", 403)
+        return bad("המכשיר הזה עוד לא נרשם.", 403)
     except (InvalidSignature, KeyError, TypeError, ValueError) as e:
         log("app sign-in failed", req["node"][1], type(e).__name__)
         return bad("הכניסה נכשלה. אפשר לנסות שוב.", 403)

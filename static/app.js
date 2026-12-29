@@ -34,7 +34,7 @@ const b2u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, 
 const u2b = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-  const d = await r.json().catch(() => ({err: T("אין גישה מהמחשב הזה.")}));
+  const d = await r.json().catch(() => ({err: T("אין גישה מהמכשיר הזה.")}));
   if (!r.ok) throw new Error(d.err || T("הפעולה נכשלה."));
   return d;
 }
@@ -405,7 +405,7 @@ function onChat(d) {
   while (M.children.length > d.items.length) M.lastChild.remove();
   shown.length = d.items.length;
   $("queue").replaceChildren(...(d.queue || []).map(t => el("div", {class: "wait"}, flow(el("div", {class: "me", text: t})), el("small", {text: T("בתור. Claude יקרא את ההודעה כשיסיים את השלב הנוכחי.")}))));
-  $("now").hidden = !(d.queue || []).length;
+  waits = !!(d.queue || []).length; $("now").hidden = !waits || Date.now() < hurried;
   const at = d.items.findIndex(i => i.k !== "me" && Date.parse(i.t) > since0); if (since0 && at > 0) M.children[at].before(el("div", {class: "new", text: T("חדש")}));
   if (first) $("toNew").hidden = !(since0 && at > 0);
   info = d; $("older").hidden = !d.more || count >= 600;
@@ -423,7 +423,8 @@ $("chat").addEventListener("scroll", ends, {passive: true});
 $("toEnd").addEventListener("click", () => $("chat").scrollTo({top: $("chat").scrollHeight, behavior: "smooth"}));
 $("toNew").addEventListener("click", () => { $("toNew").hidden = true; $("chat").querySelector(".new")?.scrollIntoView({block: "start", behavior: "smooth"}) });
 $("now").addEventListener("click", () => sendNow());
-async function sendNow() { if ($("tx").value.trim() || files().all.length) return send("now"); $("now").disabled = true; try { await act("now", {key: cur.key}) } catch {} finally { $("now").disabled = false } }
+let hurried = 0, waits = false;          // pressed: the button goes away at once, and comes back only if the messages still wait
+async function sendNow() { hurried = Date.now() + 12000; $("now").hidden = true; setTimeout(() => { if (Date.now() >= hurried) $("now").hidden = !waits }, 12100); if ($("tx").value.trim() || files().all.length) return send("now"); $("now").disabled = true; try { await act("now", {key: cur.key}) } catch {} finally { $("now").disabled = false } }
 $("older").addEventListener("click", () => { older = $("chat").scrollHeight - $("chat").scrollTop; count = Math.min(600, count * 3); shown = []; watch() });
 const HEB = [[/^Yes$/, T("אישור")], [/^No$/, T("דחייה")], [/^Yes, and (don't ask again|always allow)/, T("אישור תמיד לפעולה הזו")], [/^Yes, and switch to auto mode/, T("אישור, ומעבר למצב אוטומטי")],
   [/^Submit answers$/, T("שליחת התשובות")], [/^Cancel$/, T("ביטול")], [/^Type something else$/, T("תשובה אחרת, בטרמינל")]];
@@ -783,7 +784,7 @@ let setNo = 0;
 async function settings() {
   if (page !== "set") return; const no = ++setNo, h = host(), s = session(), S = $("set"), comp = el("div"), mine = el("div"), soft = el("div", {}, el("h2", {text: T("עדכוני תוכנה")}), el("p", {class: "n", text: T("בודקים גרסאות...")}));
   drawSoftware(soft, no); drawAccount(mine, no);
-  comp.append(el("h2", {text: T("מחשבים מורשים")}), el("p", {class: "n", text: T("רק מחשבים וטלפונים מחשבון Tailscale שלך, ורק אחרי כניסה.")}));
+  comp.append(el("h2", {text: T("מכשירים מורשים")}), el("p", {class: "n", text: T("רק מחשבים וטלפונים מחשבון Tailscale שלך, ורק אחרי כניסה.")}));
   const own = s ? el("div", {}, el("h2", {text: T("הסשן הזה: ") + nameOf(s)}),
     row(T("שם"), T("השם מוצג רק באתר הזה"), el("button", {class: "sm", text: T("שינוי שם"), onclick: async () => {
       const i = el("input", {type: "text", maxlength: 40, value: nameOf(s)}); if (await box(T("שינוי שם"), T("אם משאירים ריק, חוזר השם המקורי."), T("שמירה"), [{label: T("שם"), el: i}])) try { await act("label", {key: s.key, label: i.value}); setTimeout(settings, 100) } catch {} }})),
@@ -797,7 +798,7 @@ async function settings() {
   S.replaceChildren(mine, ...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
     soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("שימוש בכל הסשנים"), T("מי השתמש הכי הרבה בשבוע האחרון"), el("button", {class: "sm", text: T("הצגה"), onclick: () => show("use")})), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), ...(matchMedia("(display-mode: standalone)").matches ? [] : [row(T("אפליקציה"), install ? T("Swaipi בחלון משלו, עם סמל במחשב") : T("ב-Chrome או Edge: תפריט הדפדפן ואז התקנה. ב-Safari: שיתוף ואז הוספה למסך הבית או ל-Dock"),
       install && el("button", {class: "sm", text: T("התקנה"), onclick: async () => { install.prompt(); await install.userChoice; install = null; settings() }}))]), row(T("מראה"), null, lookPick()), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
-  quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המחשב הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
+  quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המכשיר הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
     c.seen && !c.this && el("button", {class: "sm", text: T("הסרת גישה"), onclick: async () => { if (await box(T(`להסיר את הגישה של ${c.name}?`), T("כדי לחזור הוא יצטרך להיכנס שוב."), T("הסרה"))) try { await act("forget", {id: c.id}); settings() } catch {} }})))) }));
 }
 async function drawSoftware(S, no) {
