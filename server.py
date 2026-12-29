@@ -12,6 +12,11 @@ Who gets in, in this order:
   3. The person: the owner's account (email and password, or Google), or a key registered from that same
      computer (passkey, or the phone app's key). There is one account. It can be created without a code only on a
      server where nobody has registered yet; later, only by a person who is signed in or has a one-time code.
+An address of the owner's own ("address", off by default) opens a second door for devices outside the private network:
+  1. It listens on 127.0.0.1 only. The owner points a reverse proxy or a tunnel there, and that one holds the certificate.
+  2. The device: it must hold a secret that it got here for a one-time code (gate_out). Without it a caller gets the
+     empty sign-in page and nothing else, and learns nothing about the server. The peer address is never used.
+  3. The person: as above.
 Sessions are read and driven through agent.py, one per machine (local, or over ssh).
 Message text and keystrokes are never logged; the log has the computer, the action and the
 session name.
@@ -41,10 +46,26 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.environ.get("SWAIPI_DIR") or os.path.expanduser("~/.config/swaipi")
 with open(os.path.join(DIR, "config.json")) as _f:
     CONF = json.load(_f)
-NAME, PORT = CONF["name"], CONF["port"]
+PORT = CONF["port"]
+
+
+def place(url):
+    """https://name or https://name:port -> how the site is called there. None: not such an address."""
+    m = re.fullmatch(r"https://([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?::(\d{1,5}))?/?", str(url).strip().lower())
+    if not m or m.group(2) and not 0 < int(m.group(2)) < 65536:
+        return None
+    host = m.group(1) + (f":{m.group(2)}" if m.group(2) not in (None, "443") else "")
+    return SimpleNamespace(name=m.group(1), host=host, origin="https://" + host, out=True)
+
+
+NET = bool(CONF.get("bind"))          # false: a server without Tailscale, reached only at the owner's address
+if not NET and not place(CONF.get("url", "")):
+    sys.exit("config.json needs a Tailscale address (name, bind) or an address of your own (url)")
+NAME = CONF["name"] if NET else place(CONF["url"]).name
 LANG = CONF["lang"] if CONF.get("lang") in ("he", "en", "fr") else ""      # empty: the browser's language
-HOST = f"{NAME}:{PORT}"
+HOST = f"{NAME}:{PORT}" if NET else place(CONF["url"]).host
 ORIGIN = "https://" + HOST
+MAIN = SimpleNamespace(name=NAME, host=HOST, origin=ORIGIN, out=not NET)
 COOKIE = "__Host-swaipi"
 LOGIN_S = 7 * 86400          # a sign-in lasts a week, and ends after 24 hours without use
 IDLE_S = 86400
@@ -54,7 +75,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.16.1"
+VERSION = "0.17.0"
 ACTIONS = {"review_scopes", "send", "now", "commands", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -98,16 +119,18 @@ def make_code():
     return f"{raw[:5]}-{raw[5:]}"
 
 
-def take_code(given):
-    """True once for the right code. Wrong tries count; the code is gone after five."""
+def take_code(given, req=None):
+    """True once for the right code. Wrong tries count; the code is gone after five. At the owner's own address anybody can
+    try, so wrong tries do not end the code there: gate_out() slows them down, and ten letters cannot be guessed that way."""
     c = load("code.json", None)
     if not c or time.time() > c["until"] or c["tries"] >= CODE_TRIES:
         return False
     if hmac.compare_digest(c["hash"], sha(re.sub(r"[\s-]", "", str(given)).upper())):
         os.remove(os.path.join(DIR, "code.json"))
         return True
-    c["tries"] += 1
-    save("code.json", c)
+    if not (req and at(req).out):
+        c["tries"] += 1
+        save("code.json", c)
     return False
 
 
@@ -118,11 +141,19 @@ JOINS = {}          # sha(code) -> {name, enter, until}: kept in memory only
 MINE = load("mine.json", {})          # with "mine" in config.json: the owner's other devices that signed in, id -> name
 WHO = {}
 OWNER = {}
+DOORS = load("doors.json", {})          # devices known at the owner's own address: "door:" + hash of their secret -> {name, added}
+ADDRESS = {**{"url": CONF.get("url", ""), "on": not NET}, **load("address.json", {})}          # kept also while it is off
+OUT = {"at": place(ADDRESS["url"]) if ADDRESS["on"] else None, "site": None}
+
+
+def at(req):
+    """The address this request came to."""
+    return req.get("at") or MAIN
 
 
 def nodes():
     """The computers that may open the site: the ones in config.json, and joined ones that were given access."""
-    return {**MINE, **{d["node"]: d["name"] for d in DEVICES.values() if d["enter"]}, **CONF.get("nodes", {})}
+    return {**MINE, **{i: d["name"] for i, d in DOORS.items()}, **{d["node"]: d["name"] for d in DEVICES.values() if d["enter"]}, **CONF.get("nodes", {})}
 
 
 async def whois(ip):
@@ -166,6 +197,13 @@ async def node_of(ip):
         WHO.clear()
     WHO[ip] = (time.monotonic(), node)
     return node
+
+
+async def still(req):
+    """Is the device behind an open connection still allowed?"""
+    if at(req).out:
+        return at(req) is OUT["at"] and req["node"][0] in DOORS
+    return await node_of(req.transport.get_extra_info("peername")[0]) == req["node"]
 
 
 def login_of(req):
@@ -220,6 +258,139 @@ async def gate(req, handler):
     return r
 
 
+# ---- the owner's own address -----------------------------------------------------------------------
+
+DOOR = "__Host-d"
+STRANGERS = {"n": 0}
+OPEN_PATHS = {"/", "/app.js", "/i18n.js", "/app.css", "/app.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-mask.png", "/icon-180.png"}
+
+
+def door_id(tok):
+    return "door:" + sha(tok)[:32] if tok and re.fullmatch(r"[A-Za-z0-9_-]{43,128}", tok) else None
+
+
+def kind_of_device(req):
+    ua = req.headers.get("User-Agent", "")
+    return next((n for k, n in (("Swaipi/", "iPhone"), ("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Mac OS X", "Mac"), ("Windows", "Windows"), ("Linux", "Linux")) if k in ua), "Browser")
+
+
+def know_door(did, name):
+    if len(DOORS) >= 200:          # those that were never used to sign in go first
+        used = {k["node"] for k in KEYS} | {v["node"] for v in LOGINS.values()}
+        for i in sorted((i for i in DOORS if i not in used), key=lambda i: DOORS[i]["added"])[:50]:
+            del DOORS[i]
+    DOORS[did] = {"name": name, "added": int(time.time())}
+    save("doors.json", DOORS)
+    log("new device at the outer address:", name)
+
+
+async def know(req):
+    """A browser hands in a one-time code and gets the secret by which it is known from now on. It still has to sign in."""
+    if not take_code((await req.json()).get("code", ""), req):
+        log("wrong code at the outer address")
+        await asyncio.sleep(1)
+        return bad("הקוד שגוי או שפג תוקפו.", 403)
+    tok = secrets.token_urlsafe(32)
+    know_door(door_id(tok), kind_of_device(req))
+    r = web.json_response({"ok": True})
+    r.set_cookie(DOOR, tok, max_age=400 * 86400, path="/", secure=True, httponly=True, samesite="Lax")
+    return r
+
+
+@web.middleware
+async def gate_out(req, handler):
+    async def go():
+        o = OUT["at"]
+        if not o or req.headers.get("Host", "").lower() != o.host:
+            return web.Response(status=421, text="כתובת לא נכונה.")
+        if (req.method not in ("GET", "HEAD") or req.path == "/ws") and req.headers.get("Origin") != o.origin:
+            return web.Response(status=403, text="הבקשה לא הגיעה מהאתר.")
+        req["at"] = o
+        did = door_id(req.headers.get("X-Swaipi-Device") or req.cookies.get(DOOR))
+        if did in DOORS:
+            if req.path == "/api/know":
+                return web.json_response({"ok": True})
+            req["node"] = (did, DOORS[did]["name"])
+            return await handler(req)
+        if req.method == "GET" and req.path in OPEN_PATHS:
+            return await handler(req)
+        if req.method == "GET" and req.path == "/api/me":
+            return web.json_response({"in": False, "known": False, "computer": "", "account": False, "password": False, "fresh": False,
+                                      "open": False, "google": False, "enrolled": False})
+        if req.method == "GET" and req.path == "/api/google/back":          # the phone app's sign-in ends in the system's browser, which has no secret
+            req["node"] = ("", "browser")
+            return await handler(req)
+        if req.method == "POST" and (req.path == "/api/know" or req.path == "/api/device/enrol" and did):
+            if STRANGERS["n"] >= 20:
+                return bad("יותר מדי ניסיונות. אפשר לנסות שוב בעוד רבע שעה.", 429)
+            STRANGERS["n"] += 1
+            try:
+                req["node"] = (did or "", kind_of_device(req))
+                r = await handler(req)
+                if req.path == "/api/device/enrol" and r.status == 200:
+                    know_door(*req["node"])
+                return r
+            finally:
+                STRANGERS["n"] -= 1
+        return bad("צריך קוד חד-פעמי מהשרת.", 403)
+    try:
+        r = await go()
+    except web.HTTPException as e:
+        r = web.Response(status=e.status, text=e.reason)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        r = bad("הבקשה לא תקינה.")
+    if not r.prepared:
+        r.headers.update(SECURITY)
+    return r
+
+
+async def out_switch(url):
+    """Opens, moves or closes the outer door. Whoever is connected there is cut off."""
+    if OUT["site"]:
+        await OUT["site"].stop()
+        OUT["site"] = None
+    OUT["at"] = place(url) if url else None
+    for c in list(CLIENTS):
+        if at(c.req).out:
+            await c.ws.close()
+    if OUT["at"]:
+        OUT["site"] = web.TCPSite(OUT["run"], "127.0.0.1", PORT + 3)
+        await OUT["site"].start()
+        log("listening for", OUT["at"].origin, "on 127.0.0.1 port", PORT + 3)
+
+
+async def address_do(m, a, c):
+    if m == "address_test":          # does the address lead here?
+        if not OUT["at"]:
+            return {"ok": False, "err": "הבקשה לא תקינה."}
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=12)) as s, s.get(OUT["at"].origin + "/api/me", allow_redirects=False) as r:
+                ok = r.status == 200 and (await r.json()).get("known") is False
+        except Exception as e:
+            log("address test:", type(e).__name__)
+            ok = False
+        return {"ok": True, "r": {"works": ok}}
+    if at(c.req).out or not NET:
+        return {"ok": False, "err": "את הכתובת משנים רק מהרשת הפרטית."}
+    url, on = str(a.get("url") or "").strip(), a.get("on") is True
+    if url and "://" not in url:
+        url = "https://" + url
+    if not place(url):
+        return {"ok": False, "err": "הכתובת לא תקינה. צריך כתובת כמו https://ai.example.com"}
+    if on and fresh():
+        return {"ok": False, "err": "קודם מגדירים אימייל וסיסמה."}
+    try:
+        await out_switch(url if on else "")
+    except OSError as e:
+        log("outer door:", type(e).__name__)
+        OUT["at"] = OUT["site"] = None
+        return {"ok": False, "err": "הפורט תפוס בשרת."}
+    ADDRESS.update(url=place(url).origin, on=on)
+    save("address.json", ADDRESS)
+    log(c.req["node"][1], "outer address", "on" if on else "off")
+    return {"ok": True, "r": {}}
+
+
 # ---- sign-in -------------------------------------------------------------------------------------
 
 CHALLENGES = {}          # node id -> (kind, challenge, time)
@@ -233,7 +404,7 @@ def set_login(req, cred, r=None):
     tok, now = secrets.token_urlsafe(32), time.time()
     LOGINS[sha(tok)] = {"node": req["node"][0], "cred": cred, "start": now, "seen": now}
     save("logins.json", LOGINS)
-    if CONF.get("mine") and req["node"][0] not in nodes():
+    if CONF.get("mine") and not at(req).out and req["node"][0] not in nodes():
         MINE[req["node"][0]] = req["node"][1]
         save("mine.json", MINE)
     r = r if r is not None else web.json_response({"ok": True})
@@ -249,18 +420,18 @@ def challenge(req, kind):
 
 
 async def me(req):
-    return web.json_response({"in": bool(login_of(req)), "computer": req["node"][1], "account": bool(ACCOUNT),
+    return web.json_response({"in": bool(login_of(req)), "known": True, "computer": req["node"][1], "account": bool(ACCOUNT),
                               "password": "hash" in ACCOUNT, "fresh": fresh(), "open": fresh(), "google": bool(GKEYS),
                               "enrolled": any(k["node"] == req["node"][0] and k.get("kind") != "device" for k in KEYS)})
 
 
 async def enrol_start(req):
-    if not take_code((await req.json()).get("code", "")):
+    if not take_code((await req.json()).get("code", ""), req):
         log("wrong code", req["node"][1])
         await asyncio.sleep(1)
         return bad("הקוד שגוי או שפג תוקפו.", 403)
     o = generate_registration_options(
-        rp_id=NAME, rp_name="Swaipi", user_name=req["node"][1], user_display_name=req["node"][1],
+        rp_id=at(req).name, rp_name="Swaipi", user_name=req["node"][1], user_display_name=req["node"][1],
         user_id=hashlib.sha256(req["node"][0].encode()).digest(),
         authenticator_selection=AuthenticatorSelectionCriteria(
             resident_key=ResidentKeyRequirement.PREFERRED, user_verification=UserVerificationRequirement.REQUIRED))
@@ -271,7 +442,7 @@ async def enrol_start(req):
 async def enrol_finish(req):
     try:
         v = verify_registration_response(credential=await req.json(), expected_challenge=challenge(req, "enrol"),
-                                         expected_rp_id=NAME, expected_origin=ORIGIN, require_user_verification=True)
+                                         expected_rp_id=at(req).name, expected_origin=at(req).origin, require_user_verification=True)
     except Exception as e:
         log("enrol failed", req["node"][1], type(e).__name__)
         return bad("ההרשמה לא הושלמה. צריך קוד חדש.", 403)
@@ -288,7 +459,7 @@ async def login_start(req):
     if not mine:
         return bad("המחשב הזה עוד לא נרשם.", 403)
     o = generate_authentication_options(
-        rp_id=NAME, user_verification=UserVerificationRequirement.REQUIRED,
+        rp_id=at(req).name, user_verification=UserVerificationRequirement.REQUIRED,
         allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(k["id"])) for k in mine])
     CHALLENGES[req["node"][0]] = ("login", o.challenge, time.monotonic())
     return web.Response(text=options_to_json(o), content_type="application/json")
@@ -299,7 +470,7 @@ async def login_finish(req):
         cred = await req.json()
         k = next(k for k in KEYS if k["id"] == cred["id"] and k["node"] == req["node"][0] and k.get("kind") != "device")
         v = verify_authentication_response(
-            credential=cred, expected_challenge=challenge(req, "login"), expected_rp_id=NAME, expected_origin=ORIGIN,
+            credential=cred, expected_challenge=challenge(req, "login"), expected_rp_id=at(req).name, expected_origin=at(req).origin,
             credential_public_key=base64url_to_bytes(k["key"]), credential_current_sign_count=k["count"],
             require_user_verification=True)
     except Exception as e:
@@ -311,7 +482,7 @@ async def login_finish(req):
     return set_login(req, k["id"])
 
 
-# ---- the phone app: a key made in the phone's secure chip, used only after Face ID or the passcode ------------
+# ---- the phone app: a key made in the phone's secure chip, which signs without asking ------------
 
 def device_key(raw):
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -328,7 +499,7 @@ async def device_enrol(req):
     except (KeyError, TypeError, ValueError) as e:
         log("bad app key", req["node"][1], type(e).__name__, e)
         return bad("הבקשה לא תקינה.")
-    if not take_code(d.get("code", "")):
+    if not take_code(d.get("code", ""), req):
         log("wrong code", req["node"][1])
         await asyncio.sleep(1)
         return bad("הקוד שגוי או שפג תוקפו.", 403)
@@ -342,6 +513,31 @@ def add_device(req, key):
     save("passkeys.json", KEYS)
     log("enrolled app", req["node"][1])
     return kid
+
+
+def new_key(a, c):
+    """A signed-in phone puts a new key in place of the one it signed in with. Everything that hung on the old one goes on."""
+    k = next((k for k in KEYS if k["id"] == c.cred and k.get("kind") == "device"), None)
+    if not k:
+        return {"ok": False, "err": "הבקשה לא תקינה."}
+    device_key(a["key"])
+    old, new = k["id"], sha(a["key"])[:32]
+    KEYS[:] = [x for x in KEYS if x["id"] != new or x is k]
+    k.update(id=new, key=a["key"])
+    for d in [*LOGINS.values(), *PUSH.values()]:
+        if d.get("cred") == old:
+            d["cred"] = new
+    if old in OPEN.get("keys", []):
+        OPEN["keys"] = [new if x == old else x for x in OPEN["keys"]]
+        save("open.json", OPEN)
+    for x in CLIENTS:
+        if x.cred == old:
+            x.cred = new
+    save("passkeys.json", KEYS)
+    save("logins.json", LOGINS)
+    save("push.json", PUSH)
+    log("new app key", c.req["node"][1])
+    return {"ok": True, "r": {}}
 
 
 async def device_start(req):
@@ -358,7 +554,7 @@ async def device_finish(req):
         d = await req.json()
         c = challenge(req, "device")
         k = next(k for k in KEYS if k["id"] == d["id"] and k["node"] == req["node"][0] and k.get("kind") == "device")
-        device_key(k["key"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi login\n{ORIGIN}\n".encode() + c,
+        device_key(k["key"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi login\n{at(req).origin}\n".encode() + c,
                                     ec.ECDSA(hashes.SHA256()))
     except StopIteration:
         return bad("המחשב הזה עוד לא נרשם.", 403)
@@ -478,7 +674,7 @@ def drop_account_logins():
 
 
 def key_ok(d):
-    """The phone app adds its key, so that the next sign-ins use Face ID."""
+    """The phone app adds its key, so that the next sign-ins need nothing."""
     if d.get("key"):
         device_key(d["key"])
     return d.get("key")
@@ -495,7 +691,7 @@ async def account_new(req):
     if err:
         return bad(err)
     if not fresh():
-        if not take_code(d.get("code", "")):
+        if not take_code(d.get("code", ""), req):
             log("wrong code", req["node"][1])
             await asyncio.sleep(1)
             return bad("הקוד שגוי או שפג תוקפו.", 403)
@@ -527,13 +723,14 @@ async def account_do(m, a, c):
     """From a person who is already signed in."""
     if m == "account":
         return {"ok": True, "r": {"email": ACCOUNT.get("email"), "password": "hash" in ACCOUNT, "linked": "google" in ACCOUNT, "open": fresh(),
-                                  "google": GKEYS.get("id"), "address": HOST, "back": ORIGIN + "/api/google/back"}}
+                                  "google": GKEYS.get("id"), "address": at(c.req).host, "back": at(c.req).origin + "/api/google/back",
+                                  "url": ADDRESS["url"], "on": bool(OUT["at"]), "door": PORT + 3, "inside": NET and not at(c.req).out}}
     if m == "phone_code":
         import segno
-        code = make_code()
-        qr = segno.make(f"swaipi://enrol?s={HOST}&c={code}", error="m", micro=False)
+        code, here = make_code(), OUT["at"] if a.get("out") and OUT["at"] else at(c.req)
+        qr = segno.make(f"swaipi://enrol?s={here.host}&c={code}", error="m", micro=False)
         log(c.req["node"][1], "phone code")
-        return {"ok": True, "r": {"code": code, "address": HOST, "qr": ["".join("1" if x else "0" for x in row) for row in qr.matrix]}}
+        return {"ok": True, "r": {"code": code, "address": here.host, "qr": ["".join("1" if x else "0" for x in row) for row in qr.matrix]}}
     if m == "google_set":
         gid, sec = str(a.get("id", "")).strip(), str(a.get("secret", "")).strip()
         if gid and not (re.fullmatch(r"[\w.-]{10,200}\.apps\.googleusercontent\.com", gid) and re.fullmatch(r"[\w-]{10,200}", sec)):
@@ -579,7 +776,7 @@ async def google_start(req):
     state, ver, nonce = (secrets.token_urlsafe(32) for _ in range(3))
     GOOGLE[state] = {"node": req["node"][0], "ver": ver, "nonce": nonce, "link": link, "app": str(d.get("app") or "")[:64], "at": now}
     from urllib.parse import urlencode
-    q = {"client_id": g["id"], "redirect_uri": ORIGIN + "/api/google/back", "response_type": "code", "scope": "openid email", "state": state,
+    q = {"client_id": g["id"], "redirect_uri": at(req).origin + "/api/google/back", "response_type": "code", "scope": "openid email", "state": state,
          "nonce": nonce, "code_challenge_method": "S256", "prompt": "select_account",
          "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(ver.encode()).digest()).rstrip(b"=").decode()}
     r = web.json_response({"url": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(q)})
@@ -587,10 +784,10 @@ async def google_start(req):
     return r
 
 
-async def google_claims(code, p):
+async def google_claims(code, p, origin):
     g = GKEYS
     async with ClientSession(timeout=ClientTimeout(total=20)) as s, s.post(GOOGLE_TOKEN, data={
-            "code": code, "client_id": g["id"], "client_secret": g["secret"], "redirect_uri": ORIGIN + "/api/google/back",
+            "code": code, "client_id": g["id"], "client_secret": g["secret"], "redirect_uri": origin + "/api/google/back",
             "grant_type": "authorization_code", "code_verifier": p["ver"]}) as r:
         if r.status != 200:
             raise ValueError(f"google {r.status}")
@@ -610,12 +807,12 @@ async def google_back(req):
 
     def go(where):
         return web.Response(status=302, headers={"Location": where})
-    if (not p or p["node"] != req["node"][0] or time.monotonic() - p["at"] > 600
+    if (not p or p["node"] != req["node"][0] and not (p["app"] and at(req).out) or time.monotonic() - p["at"] > 600
             or not p["app"] and req.cookies.get("__Host-g") != sha(req.query["state"])):
         return go("/?g=fail")
     fail = "swaipi://google?e=" if p["app"] else "/?g="
     try:
-        c = await google_claims(req.query["code"], p)
+        c = await google_claims(req.query["code"], p, at(req).origin)
     except Exception as e:
         log("google sign-in failed", req["node"][1], type(e).__name__)
         return go(fail + "fail")
@@ -1130,6 +1327,8 @@ async def join(req, ip):
 
 async def join_do(d, a, node):
     if d["m"] == "join_new":
+        if not NET:
+            return {"ok": False, "err": "הוספת מחשבים עובדת רק דרך Tailscale."}
         name = str(a["name"]).strip()[:30]
         if not name or len(DEVICES) >= 30:
             return {"ok": False, "err": "הבקשה לא תקינה."}
@@ -1397,7 +1596,7 @@ async def push_do(d, a, c):
 
 
 # ---- Siri, notification buttons and the widget: one signed request at a time ---------------------------------
-# They work without opening the app, so they cannot ask for Face ID. The phone holds a second key for them, made in its
+# They work without opening the app. The phone holds a second key for them, made in its
 # secure chip and registered only from a signed-in app. Each request is signed whole, is good for two minutes and once,
 # must come from the same phone on the network, and can do only what is listed here.
 
@@ -1412,7 +1611,7 @@ async def quick(req):
     try:
         d = await req.json()
         k = next(k for k in KEYS if k["id"] == d["id"] and k["node"] == req["node"][0] and k.get("quick"))
-        device_key(k["quick"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi quick\n{ORIGIN}\n{d['q']}".encode(), ec.ECDSA(hashes.SHA256()))
+        device_key(k["quick"]).verify(base64.b64decode(d["sig"], validate=True), f"swaipi quick\n{at(req).origin}\n{d['q']}".encode(), ec.ECDSA(hashes.SHA256()))
         q, now = json.loads(d["q"]), time.time()
         for s in [s for s, t in QUICK_SEEN.items() if now - t > 300]:
             del QUICK_SEEN[s]
@@ -1547,12 +1746,18 @@ async def act(c, d):
         log(node[1], "removed access of", nodes().get(a["id"]))
         if MINE.pop(a["id"], None):
             save("mine.json", MINE)
+        if DOORS.pop(a["id"], None):
+            save("doors.json", DOORS)
         for o in list(CLIENTS):
             if o.req["node"][0] == a["id"]:
                 await o.ws.close()
         return {"ok": True, "r": {}}
     if m in ("account", "account_set", "phone_code", "google_set"):
         return await account_do(m, a, c)
+    if m == "key_new":
+        return new_key(a, c)
+    if m in ("address_set", "address_test"):
+        return await address_do(m, a, c)
     if m == "software":
         return await software()
     if m in ("push_set", "push_places", "quick_set"):
@@ -1595,7 +1800,7 @@ async def ws(req):
     try:
         await c.send(hosts_msg())
         async for msg in s:
-            if msg.type != WSMsgType.TEXT or not login_of(req) or await node_of(req.transport.get_extra_info("peername")[0]) != req["node"]:
+            if msg.type != WSMsgType.TEXT or not login_of(req) or not await still(req):
                 break
             d = json.loads(msg.data)
             if d.get("t") == "view":
@@ -1701,12 +1906,7 @@ async def straight(sock, run, ctx):
 
 
 async def main():
-    CONF["cert"] = os.path.expanduser(CONF["cert"])
-    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(os.path.join(CONF["cert"], "cert.pem"), os.path.join(CONF["cert"], "key.pem"))
-    app = web.Application(middlewares=[gate], client_max_size=64 << 10)
-    app.add_routes([
+    routes = [
         web.get("/", page("index.html", "text/html")), web.get("/app.js", page("app.js", "text/javascript")), web.get("/i18n.js", page("i18n.js", "text/javascript")),
         web.get("/app.css", page("app.css", "text/css")),
         web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
@@ -1716,7 +1916,21 @@ async def main():
         web.post("/api/open", open_door), web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
         web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),
         web.post("/api/login/start", login_start), web.post("/api/device/enrol", device_enrol),
-        web.post("/api/device/start", device_start), web.post("/api/quick", quick), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)])
+        web.post("/api/device/start", device_start), web.post("/api/quick", quick), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)]
+    outer = web.Application(middlewares=[gate_out], client_max_size=64 << 10)
+    outer.add_routes([*routes, web.post("/api/know", know)])
+    OUT["run"] = web.AppRunner(outer, access_log=None)
+    await OUT["run"].setup()
+    if OUT["at"]:
+        await out_switch(OUT["at"].origin)
+    if not NET:
+        return await asyncio.gather(watch_lists(), keep_links(), *(a.run() for a in AGENTS.values()))
+    CONF["cert"] = os.path.expanduser(CONF["cert"])
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(os.path.join(CONF["cert"], "cert.pem"), os.path.join(CONF["cert"], "key.pem"))
+    app = web.Application(middlewares=[gate], client_max_size=64 << 10)
+    app.add_routes(routes)
     run = web.AppRunner(app, access_log=None)
     await run.setup()
     if not CONF["bind"].startswith("100."):

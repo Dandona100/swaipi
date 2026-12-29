@@ -24,7 +24,7 @@
 
 ## התקנה
 
-‏Linux עם Python 3.12 ומעלה, tmux ו-[Tailscale](https://tailscale.com) (עם תעודות HTTPS). ‏Claude Code בכל מחשב שמריץ סשנים.
+‏Linux עם Python 3.12 ומעלה, tmux ו-[Tailscale](https://tailscale.com) (עם תעודות HTTPS), או [כתובת משלכם](#כתובת-משלכם). ‏Claude Code בכל מחשב שמריץ סשנים.
 
 </div>
 
@@ -40,6 +40,24 @@ git clone https://github.com/Dandona100/swaipi && cd swaipi && ./install.sh
 3. **טלפון:** הגדרות > חיבור טלפון.
 4. **מחשבים נוספים:** חיבורים > הוספת מחשב.
 
+### כתובת משלכם
+
+לא חייבים Tailscale. ב-הגדרות > כתובת משלך אפשר לשים כל כתובת https, למשל `https://ai.example.com`. מפנים את הפרוקסי או המנהרה שלכם ל-`127.0.0.1:8793` בשרת, ומשאירים את הכותרת `Host`.
+
+</div>
+
+```
+ai.example.com {
+    reverse_proxy 127.0.0.1:8793
+}
+```
+
+<div dir="rtl">
+
+זה Caddy. גם nginx, ‏Cloudflare Tunnel ו-Tailscale Funnel מתאימים. התקנה בלי Tailscale בכלל: `SWAIPI_URL=https://ai.example.com ./install.sh`. הוספת מחשבים נוספים עדיין דורשת Tailscale.
+
+### עוד
+
 - **כניסה עם Google:** מוסיפים מפתח Google משלכם בהגדרות > Google.
 - **שכחתם סיסמה:** `~/.local/share/swaipi/venv/bin/python ~/.local/share/swaipi/server.py code`
 - **עדכון:** `git pull && ./install.sh`
@@ -50,8 +68,9 @@ git clone https://github.com/Dandona100/swaipi && cd swaipi && ./install.sh
 
 מי שנכנס יכול לעשות כל מה שהסשנים שלכם יכולים.
 
-- רק מכשירים של משתמש ה-Tailscale שלכם מגיעים לאתר. אל תחשפו אותו דרך פרוקסי ציבורי או Tailscale Funnel.
-- הטלפון נכנס עם Face ID ומפתח שלא יוצא מהשבב המאובטח שלו.
+- כברירת מחדל רק מכשירים של משתמש ה-Tailscale שלכם מגיעים לאתר. אל תפנו פרוקסי לפורט 8790.
+- בכתובת משלכם, מכשיר חדש צריך קוד חד-פעמי לפני שהוא רואה משהו, ואחריו את הסיסמה (לטלפון מספיק הקוד). הכתובת פתוחה לאינטרנט, אז כדאי להשתמש בה רק אם צריך.
+- הטלפון נכנס עם מפתח שלא יוצא מהשבב המאובטח שלו.
 - ‏Siri, הווידג'ט והכפתורים בהתראות משתמשים במפתח שני, שיכול רק לקרוא, לענות, לכתוב ולעצור.
 - העוזרים בפיצול משימה וב-Code Review לא יכולים לשנות קבצים. מה שנראה כמו סוד לא נשלח ל-Codex, אבל הבדיקה עלולה לפספס.
 

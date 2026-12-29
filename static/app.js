@@ -43,17 +43,17 @@ function doorErr(e) {
   $("doorErr").hidden = false;
 }
 let me = null;
-/* way: in = the owner's account, new = the first account on this server, reset = a new password with a code, code = register this computer */
+/* way: know = a device that this server does not know yet, at the owner's own address, in = the owner's account, new = the first account on this server, reset = a new password with a code, code = register this computer */
 function doorShow(way) {
-  const acct = way !== "code", fresh = way === "new", reset = way === "reset", has = me.account;
+  const know = way === "know", acct = way !== "code", fresh = way === "new", reset = way === "reset", has = me.account;
   $("doorErr").hidden = true; $("door").dataset.way = way;
-  $("doorTitle").textContent = T(fresh ? "יצירת החשבון שלך" : reset ? "סיסמה חדשה" : "כניסה");
-  $("doorText").textContent = T(fresh ? "השרת הזה חדש. החשבון הראשון הוא של בעל השרת, והוא נשמר רק כאן." : reset || way === "code" ? "את הקוד מקבלים באתר, במחשב שכבר מחובר: הגדרות > חיבור טלפון, או בשרת עצמו עם server.py code." : has ? "" : "עוד לא הוגדרו כאן אימייל וסיסמה. אפשר להגדיר אותם אחרי הכניסה, בהגדרות.");
+  $("doorTitle").textContent = T(know ? "מכשיר חדש" : fresh ? "יצירת החשבון שלך" : reset ? "סיסמה חדשה" : "כניסה");
+  $("doorText").textContent = T(fresh ? "השרת הזה חדש. החשבון הראשון הוא של בעל השרת, והוא נשמר רק כאן." : know || reset || way === "code" ? "את הקוד מקבלים באתר, במחשב שכבר מחובר: הגדרות > חיבור טלפון, או בשרת עצמו עם server.py code." : has ? "" : "עוד לא הוגדרו כאן אימייל וסיסמה. אפשר להגדיר אותם אחרי הכניסה, בהגדרות.");
   $("acct").hidden = !(fresh || reset || way === "in" && me.password); $("codeRow").hidden = !reset; $("pcode").required = reset;
   $("acctGo").textContent = T(fresh ? "יצירת חשבון" : reset ? "שמירה וכניסה" : "כניסה"); $("pass").autocomplete = fresh || reset ? "new-password" : "current-password"; $("pass").minLength = fresh || reset ? 10 : 0;
-  $("enrol").hidden = way !== "code"; $("google").hidden = !(me.google && (fresh || way === "in" && has)); $("login").hidden = !(way === "in" && me.enrolled);
+  $("enrol").hidden = way !== "code" && !know; $("google").hidden = !(me.google && (fresh || way === "in" && has)); $("login").hidden = !(way === "in" && me.enrolled);
   $("login").className = me.password || me.google && has ? "alt" : "go";
-  $("forgot").hidden = !(way === "in" && me.password); $("useCode").hidden = way !== "in"; $("doorBack").hidden = !(way === "reset" || way === "code" && (me.account || me.enrolled));
+  $("forgot").hidden = !(way === "in" && me.password); $("useCode").hidden = way !== "in" || me.known === false; $("doorBack").hidden = !(way === "reset" || way === "code" && (me.account || me.enrolled));
 }
 async function door() {
   $("app").hidden = true;
@@ -61,6 +61,7 @@ async function door() {
   if (me && !me.in && me.open) { try { await api("/api/open", {}); me.in = true } catch (e) { doorErr(e) } }
   if (me && me.in) { $("door").hidden = true; $("app").hidden = false; connect(); return }
   $("door").hidden = false; if (!me) return;
+  if (me.known === false) return doorShow("know");
   doorShow(me.fresh ? "new" : me.account || me.enrolled ? "in" : "code");
   const g = new URLSearchParams(location.search).get("g"); if (g) { history.replaceState(null, "", "/"); doorErr(new Error(g === "other" ? "חשבון Google הזה לא מחובר לשרת הזה." : "הכניסה עם Google לא הושלמה. אפשר לנסות שוב.")) }
 }
@@ -77,6 +78,7 @@ $("doorBack").addEventListener("click", () => doorShow("in"));
 $("enrol").addEventListener("submit", async e => {
   e.preventDefault(); $("doorErr").hidden = true;
   try {
+    if ($("door").dataset.way === "know") { await api("/api/know", {code: $("code").value}); $("code").value = ""; return await door() }
     const o = await api("/api/enrol/start", {code: $("code").value});
     o.challenge = u2b(o.challenge); o.user.id = u2b(o.user.id);
     o.excludeCredentials = (o.excludeCredentials || []).map(c => ({...c, id: u2b(c.id)}));
@@ -731,11 +733,21 @@ function qrCode(rows) {
   s.setAttribute("viewBox", `-3 -3 ${n + 6} ${n + 6}`); s.setAttribute("class", "qr"); s.setAttribute("role", "img"); s.setAttribute("aria-label", T("קוד לסריקה")); s.append(p);
   p.setAttribute("d", rows.flatMap((r, y) => [...r].map((c, x) => c === "1" ? `M${x} ${y}h1v1h-1z` : "")).join("")); return s;
 }
-async function phone() {
-  let r; try { r = await act("phone_code", {}) } catch { return }
-  await box(T("חיבור טלפון"), T("סורקים את הקוד במצלמה של הטלפון, פותחים ב-Swaipi ולוחצים על חיבור. הטלפון צריך להיות מחובר ל-Tailscale."), null, [], [qrCode(r.qr),
-    el("p", {}, T("או מקלידים באפליקציה: ")), el("div", {class: "cmd", dir: "ltr", text: r.address + "\n" + r.code}), el("p", {class: "n", text: T("הקוד טוב ל-10 דקות ולטלפון אחד.")})]);
+/* out: for the owner's own address, where a computer needs a code too */
+async function phone(out = false) {
+  let r; try { r = await act("phone_code", {out}) } catch { return }
+  await box(T(out ? "מכשיר חדש" : "חיבור טלפון"), T(out ? "בטלפון: סורקים את הקוד במצלמה ופותחים ב-Swaipi. במחשב: פותחים את הכתובת בדפדפן ומקלידים את הקוד." : "סורקים את הקוד במצלמה של הטלפון, פותחים ב-Swaipi ולוחצים על חיבור. הטלפון צריך להיות מחובר ל-Tailscale."), null, [], [qrCode(r.qr),
+    el("p", {}, T("או מקלידים באפליקציה: ")), el("div", {class: "cmd", dir: "ltr", text: r.address + "\n" + r.code}), el("p", {class: "n", text: T(out ? "הקוד טוב ל-10 דקות ולמכשיר אחד." : "הקוד טוב ל-10 דקות ולטלפון אחד.")})]);
 }
+/* An address of the owner's own, for devices outside the private network. Off until it is set. */
+async function setAddress(a) {
+  const i = el("input", {type: "text", dir: "ltr", autocomplete: "off", inputmode: "url", required: true, placeholder: "https://ai.example.com", value: a.url || ""});
+  if (!await box(T("כתובת משלך"), T(`הכתובת צריכה להוביל ל-127.0.0.1:${a.door} במחשב השרת, דרך פרוקסי או מנהרה שלך (Caddy, nginx, Cloudflare Tunnel). הם גם אחראים לתעודת ה-HTTPS.`), T("הפעלה"), [{label: T("כתובת"), el: i}],
+    [el("p", {class: "n", text: T("כשהיא פועלת אפשר להגיע לשרת מחוץ לרשת הפרטית. מכשיר חדש נכנס רק עם קוד חד-פעמי.")})])) return false;
+  return turnAddress(i.value.trim(), true);
+}
+async function turnAddress(url, on) { try { await act("address_set", {url, on}) } catch { return false } setTimeout(settings, 250); if (on) testAddress() }
+async function testAddress() { toast("בודקים את הכתובת..."); try { toast((await act("address_test", {})).works ? "הכתובת עובדת" : "הכתובת עוד לא מובילה לשרת. כדאי לבדוק את הפרוקסי או המנהרה.") } catch {} }
 /* A server without a password: a line with a button, until one is set */
 function noPassword(a) {
   const n = $("noPass"); n.hidden = !!a.email || a.linked || store.get("passLater", false); if (n.hidden) return;
@@ -760,7 +772,8 @@ async function drawAccount(S, no) {
   const b = (t, fn) => el("button", {class: "sm", text: T(t), onclick: fn});
   S.replaceChildren(el("h2", {text: T("החשבון שלך")}), row(T("אימייל וסיסמה"), a.password ? a.email : T("עוד לא הוגדרו"), b(a.password ? "שינוי" : "הגדרה", () => setPassword(a))),
     row("Google", !a.google ? T("צריך מפתח של Google לשרת הזה") : a.linked ? T("מחובר") : T("המפתח מוגדר, החשבון עוד לא חובר"), a.google && !a.linked && b("חיבור החשבון שלי", () => goGoogle(true).catch(e => toast(e.message))), b(a.google ? "המפתח" : "הגדרה", () => setGoogle(a))),
-    row(T("חיבור טלפון"), T("סריקה אחת, בלי להקליד כתובת או סיסמה"), b("הצגת קוד", phone)));
+    row(T("חיבור טלפון"), T("סריקה אחת, בלי להקליד כתובת או סיסמה"), b("הצגת קוד", () => phone(!a.inside))),
+    ...(a.inside ? [row(T("כתובת משלך"), a.url || T("כניסה גם בלי Tailscale"), a.on && b("בדיקה", testAddress), a.on && b("מכשיר חדש", () => phone(true)), a.url && b("שינוי", () => setAddress(a)), sw(T("כתובת משלך"), a.on, v => v && !a.url ? setAddress(a) : turnAddress(a.url, v)))] : []));
 }
 
 /* ---- settings ---- */
