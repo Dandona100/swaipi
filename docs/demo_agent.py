@@ -29,12 +29,17 @@ def answer(m, a):
         if a["key"] != "checkout":
             QUEUE[:] = [*QUEUE, a["text"]] if m == "send" else []
         return {}
+    if m == "chat" and a["key"] == "billing":          # a long one, loaded in parts
+        n, all_ = int(a.get("n") or 80), [x for i in range(40) for x in ({"k": "me", "id": f"m{i}", "text": f"Question {i + 1}"}, *({"k": "it", "id": f"a{i}-{j}", "text": f"Answer {i + 1}, part {j + 1}. " + "The invoices were checked against the bank. " * 12} for j in range(4)))]
+        return {"same": True} if a.get("sig") == f"b{n}" else dict(CHAT, ask=None, items=all_[-n:], more=len(all_) > n, sig=f"b{n}")
     if m == "chat":
         if a["key"] != "checkout" and QUEUE:
             return dict(CHAT, ask=None, queue=list(QUEUE), sig="q" + str(len(QUEUE)))
         return {"same": True} if a.get("sig") == "1" else CHAT if a["key"] == "checkout" else dict(CHAT, ask=None)
     if m == "screen":
         return {"same": True} if a.get("sig") else TERM
+    if m == "commands":
+        return [{"name": n, "what": w} for n, w in (("compact", "מסכם את השיחה כדי לפנות מקום"), ("clear", "שיחה חדשה וריקה באותו סשן. הקודמת נשמרת"), ("context", "מה ממלא את חלון ההקשר"), ("code-review", "מחפש באגים בשינויים"), ("deploy", "Build the site and publish it"))]
     if m == "limits":
         now = time.time()
         return {"read": now - 70, "windows": [{"kind": "five", "name": None, "pct": 34, "at": now + 9000}, {"kind": "week", "name": None, "pct": 81, "at": now + 260000},

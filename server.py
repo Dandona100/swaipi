@@ -54,8 +54,8 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.16.0"
-ACTIONS = {"review_scopes", "send", "now", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
+VERSION = "0.16.1"
+ACTIONS = {"review_scopes", "send", "now", "commands", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
 SLOW = {"limits": 60, "usage": 120, "usage_all": 400, "model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
@@ -1569,7 +1569,7 @@ async def act(c, d):
         return {"ok": False, "err": "פעולה לא מוכרת."}
     if m == "upload" and len(a.get("data", "")) > MAX_FILE * 4 // 3 + 4:
         return {"ok": False, "err": "הקובץ גדול מדי. אפשר לצרף עד 10MB."}
-    if m not in ("keys", "folders", "agents", "conn", "login_state", "limits", "usage", "usage_all"):
+    if m not in ("keys", "folders", "agents", "conn", "login_state", "commands", "limits", "usage", "usage_all"):
         log(node[1], m, d["host"], str(a.get("key") or a.get("do") or a.get("tool") or a.get("name") or "")[:60].replace("\n", " "))
     r = await AGENTS[d["host"]].call(m, a, SLOW.get(m, 30))
     c.kick.set()

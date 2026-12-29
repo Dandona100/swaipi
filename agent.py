@@ -435,6 +435,12 @@ def to_items(d):
     q = d.get("attachment")
     if d.get("type") == "attachment" and isinstance(q, dict) and q.get("type") == "queued_command":          # read in the middle of a turn
         d = {**d, "type": "user", "message": {"content": q.get("prompt")}, "origin": q.get("origin"), "isMeta": q.get("isMeta")}
+    if d.get("type") == "system" and not d.get("isSidechain") and isinstance(d.get("content"), str):
+        if d.get("subtype") == "informational" and d["content"].startswith("Unknown command"):
+            return [{"k": "note", "text": d["content"][:200], "id": d.get("uuid"), "t": d.get("timestamp")}]
+        if d.get("subtype") != "local_command":
+            return []
+        d = {**d, "type": "user", "message": {"content": d["content"]}}
     if d.get("isSidechain") or d.get("type") not in ("user", "assistant"):
         return []
     c, uid, t = (d.get("message") or {}).get("content"), d.get("uuid"), d.get("timestamp")
@@ -459,8 +465,16 @@ def to_items(d):
             return [{"k": "note", "text": "הודעה מסשן אחר" + (": " + m.group(1) if m else ""), "id": uid, "t": t}]
         if kind == "task-notification":
             return [{"k": "note", "text": "עדכון ממשימת רקע", "id": uid, "t": t}]
+        if d.get("isMeta") and txt.startswith("## Context Usage"):          # what /context wrote; the lists of single tools are left out
+            return [{"k": "it", "text": txt.split("\n### MCP Tools")[0][:8000], "id": f"{uid}-0", "t": t}]
         if d.get("isMeta") or (kind and kind != "human"):
             return []
+        said = re.fullmatch(r"\s*<local-command-(?:stdout|stderr)>(.*)</local-command-(?:stdout|stderr)>\s*", txt, re.S)
+        if said:
+            say = ANSI.sub("", said.group(1)).replace("(ctrl+o to see full summary)", "").strip()
+            if not say or "Context usage" in say[:40] or say == "Compacted":
+                return []
+            return [{"k": "note", "text": say, "id": uid, "t": t}] if len(say) < 200 and "\n" not in say else [{"k": "it", "text": "```\n" + say[:8000] + "\n```", "id": f"{uid}-0", "t": t}]
         cmd = re.search(r"<command-name>(.*?)</command-name>", txt, re.S)
         if cmd:
             arg = re.search(r"<command-args>(.*?)</command-args>", txt, re.S)
@@ -505,7 +519,7 @@ class Chat:
                     break
                 self.pos += len(line)
                 head = line[:4000]
-                if b'"queued_command"' not in head and b'"user"' not in head and b'"assistant"' not in head and len(line) > 4000 and \
+                if b'"queued_command"' not in head and b'"local_command"' not in head and b'"user"' not in head and b'"assistant"' not in head and len(line) > 4000 and \
                         b'"type":"user"' not in line[-4000:] and b'"type":"assistant"' not in line[-4000:]:
                     continue
                 try:
@@ -966,6 +980,71 @@ def m_helper(a):
         if not folder or os.path.realpath(folder) in ("/", os.path.realpath(HOME)):
             raise Refused("הסשן לא עובד בתיקיית פרויקט, ולכן העוזר לא יכול לקרוא קבצים.")
     return run_claude(a["id"], text, a["schema"], a["model"], folder)
+
+
+# ---- slash commands -------------------------------------------------------------------------------------
+# Read from the files that Claude Code itself reads. Those that only open a menu in the terminal are left out.
+
+BUILT_IN = {"compact": "מסכם את השיחה כדי לפנות מקום", "clear": "שיחה חדשה וריקה באותו סשן. הקודמת נשמרת", "context": "מה ממלא את חלון ההקשר",
+            "init": "כותב קובץ CLAUDE.md שמסביר את הפרויקט", "code-review": "מחפש באגים בשינויים", "simplify": "מפשט את הקוד שהשתנה",
+            "security-review": "בדיקת אבטחה לשינויים בענף", "run": "מפעיל את הפרויקט ובודק שהשינוי עובד", "loop": "חוזר על בקשה בקצב קבוע"}
+
+
+def told(path):
+    """(description, may a person call it) from the head of a skill or command file."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(12000)
+    except OSError:
+        return "", False
+    m = re.match(r"---\s*\n(.*?)\n---", head, re.S)
+    top = m.group(1) if m else ""
+    d = re.search(r"^description:[ \t]*(?:[>|][-+]?[ \t]*\n)?((?:.*)(?:\n[ \t]+.*)*)", top, re.M)
+    return " ".join(d.group(1).split()).strip("\"'")[:200] if d else "", not re.search(r"^user-invocable:\s*false", top, re.M | re.I)
+
+
+def commands_in(folder, before=""):
+    out = {}
+    for f in glob.glob(os.path.join(glob.escape(folder), "skills/*/SKILL.md")):
+        out[before + os.path.basename(os.path.dirname(f))] = f
+    base = os.path.join(folder, "commands")
+    for f in glob.glob(os.path.join(glob.escape(base), "**/*.md"), recursive=True):
+        out[before + os.path.relpath(f, base)[:-3].replace(os.sep, ":")] = f
+    return out
+
+
+def m_commands(a):
+    s, home = find(a["key"]), os.path.join(HOME, ".claude")
+    if s.get("kind", "claude") != "claude":
+        return []
+    own = {**commands_in(home), **(commands_in(os.path.join(s["cwd"], ".claude")) if s.get("cwd") else {})}
+    more = {}
+
+    def read(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+    on = read(os.path.join(home, "settings.json")).get("enabledPlugins") or {}
+    for name, got in (read(os.path.join(home, "plugins/installed_plugins.json")).get("plugins") or {}).items():
+        for x in got if isinstance(got, list) else [got]:
+            if on.get(name) and isinstance(x, dict) and x.get("installPath"):
+                more.update(commands_in(x["installPath"], name.split("@")[0] + ":"))
+    who = read(os.path.join(HOME, ".claude.json")).get("oauthAccount") or {}          # skills that come with the account
+    mine = f"{who.get('organizationUuid')}_{who.get('accountUuid')}"
+    if re.fullmatch(r"[0-9a-f-]{36}_[0-9a-f-]{36}", mine):
+        for f in glob.glob(os.path.join(home, "skills/synced", mine, "*/SKILL.md")):
+            more["anthropic-skills:" + os.path.basename(os.path.dirname(f))] = f
+        for d in sorted(glob.glob(os.path.join(home, "plugins/synced", mine, "*/"))):
+            more.update(commands_in(d.rstrip("/"), os.path.basename(d.rstrip("/")).split("~")[0] + ":"))
+    out = [{"name": k, "what": v} for k, v in BUILT_IN.items() if k not in own]
+    for group in (own, more):
+        for name in sorted(group):
+            what, ok = told(group[name])
+            if ok and re.fullmatch(r"[\w:.-]{1,100}", name):
+                out.append({"name": name, "what": what})
+    return out[:400]
 
 
 # ---- agents at work ----------------------------------------------------------------------------------

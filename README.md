@@ -12,6 +12,7 @@ A private site and iPhone app for the Claude Code, Codex and Grok Build sessions
 - **Split a task.** One model plans, another looks for risks, and you get one answer and a list of what they disagreed on.
 - **Code Review.** Codex checks what Claude wrote, and one click sends the findings back to be fixed.
 - **Running agents.** Which model, on which computer, for how long.
+- **Commands.** Type / for the commands and skills of the session.
 - **Limits and usage.** How much of the 5-hour and weekly limits is used, how full the context is, and tokens by model and by day.
 - **On the iPhone:** Siri, a widget, dictation that detects the language, and approving from the notification.
 

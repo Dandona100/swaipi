@@ -2,6 +2,17 @@
 /* The Hebrew text is the key. T() finds the whole sentence, or a pattern where {} stands for a value.
    Rows: Hebrew, English, French. A sentence missing here is shown in Hebrew. Load before app.js. */
 const TEXTS = [
+["כתבו הודעה, או / לפקודות", "Write a message, or / for commands", "Écrivez un message, ou / pour les commandes"],
+["מסכם את השיחה כדי לפנות מקום", "Sums up the conversation to free space", "Résume la conversation pour libérer de la place"],
+["שיחה חדשה וריקה באותו סשן. הקודמת נשמרת", "A new, empty conversation in the same session. The old one is kept", "Une nouvelle conversation vide dans la même session. L'ancienne est conservée"],
+["מה ממלא את חלון ההקשר", "What fills the context window", "Ce qui remplit la fenêtre de contexte"],
+["כותב קובץ CLAUDE.md שמסביר את הפרויקט", "Writes a CLAUDE.md file that explains the project", "Écrit un fichier CLAUDE.md qui explique le projet"],
+["מחפש באגים בשינויים", "Looks for bugs in the changes", "Cherche des bugs dans les modifications"],
+["מפשט את הקוד שהשתנה", "Simplifies the code that changed", "Simplifie le code modifié"],
+["בדיקת אבטחה לשינויים בענף", "Security check of the changes in the branch", "Contrôle de sécurité des modifications de la branche"],
+["מפעיל את הפרויקט ובודק שהשינוי עובד", "Runs the project and checks that the change works", "Lance le projet et vérifie que la modification fonctionne"],
+["חוזר על בקשה בקצב קבוע", "Repeats a request at a fixed pace", "Répète une demande à intervalle régulier"],
+["הודעה קודמת", "Previous message", "Message précédent"],
 ["5 השעות הנוכחיות", "Current session", "Session en cours"],
 ["כל המודלים", "All models", "Tous les modèles"],
 ["מכסה ושימוש", "Limits and usage", "Limites et utilisation"],

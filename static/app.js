@@ -104,7 +104,7 @@ let since = 0, sock, seq = 0, tries = 0, viewNo = 0;
 const waiting = new Map();
 function connect() {
   sock = new WebSocket(`wss://${location.host}/ws`);
-  sock.onopen = () => { tries = 0; since = Date.now(); setTimeout(() => list(), 15500); $("off").hidden = true; watch(); quiet(ask("prefs", {}).then(followPrefs)); quiet(ask("account", {}).then(noPassword)) };
+  sock.onopen = () => { tries = 0; since = Date.now(); setTimeout(() => { listSig = ""; draw() }, 15500); $("off").hidden = true; watch(); quiet(ask("prefs", {}).then(followPrefs)); quiet(ask("account", {}).then(noPassword)) };
   sock.onmessage = e => {
     const d = JSON.parse(e.data);
     if (d.t === "res") { const w = waiting.get(d.n); waiting.delete(d.n); if (w) d.ok ? w[0](d.r) : w[1](new Error(d.err)) }
@@ -266,11 +266,11 @@ function open(key) {
   if (key !== cur.key) { drafts.set(cur.host + "/" + cur.key, $("tx").value) }
   if (key !== cur.key || !since0) since0 = seenAt[cur.host + "/" + key] || 0;
   cur.key = key; openOf[cur.host] = key; store.set("open", openOf); store.set("host", cur.host);
-  $("tx").value = drafts.get(cur.host + "/" + key) || "";
+  $("tx").value = drafts.get(cur.host + "/" + key) || ""; $("cmds").hidden = true;
   B.classList.remove("g"); clearInterval(tick); setNo++; count = 80; clear(); draw(); showTray(); watch();
 }
 const drafts = new Map();
-function clear() { shown = []; $("queue").replaceChildren(); $("now").hidden = $("toNew").hidden = $("toEnd").hidden = true; $("msgs").replaceChildren(); $("ask").replaceChildren(); $("review").replaceChildren(); revSig = ""; $("split").replaceChildren(); splitSig = ""; askFp = null; $("older").hidden = true; rows = []; $("pre").replaceChildren(); $("empty").hidden = true; info = {} }
+function clear() { shown = []; $("queue").replaceChildren(); $("now").hidden = $("toNew").hidden = $("toEnd").hidden = $("toPrev").hidden = true; $("msgs").replaceChildren(); $("ask").replaceChildren(); $("review").replaceChildren(); revSig = ""; $("split").replaceChildren(); splitSig = ""; askFp = null; $("older").hidden = true; rows = []; $("pre").replaceChildren(); $("empty").hidden = true; info = {} }
 function watch() {
   viewNo++;
   const on = cur.key && !B.classList.contains("g") && !document.hidden;
@@ -408,10 +408,15 @@ function onChat(d) {
   if (first) $("toNew").hidden = !(since0 && at > 0);
   info = d; $("older").hidden = !d.more || count >= 600;
   drawAsk(d.ask); chips();
-  if (first && older) { c.scrollTop = c.scrollHeight - older; older = 0 } else if (low || first) c.scrollTop = c.scrollHeight;
+  if (first && older) { c.scrollTop = c.scrollHeight - older; older = 0; if (seek) toPrev() } else if (low || first) c.scrollTop = c.scrollHeight;
 }
 let older = 0, since0 = 0;
-const ends = () => { const c = $("chat"); $("toEnd").hidden = c.scrollHeight - c.scrollTop - c.clientHeight < 160; const n = c.querySelector(".new"); if (n && n.getBoundingClientRect().top > c.getBoundingClientRect().top - 20) $("toNew").hidden = true };
+const ends = () => { const c = $("chat"); $("toEnd").hidden = c.scrollHeight - c.scrollTop - c.clientHeight < 160; const n = c.querySelector(".new"); if (n && n.getBoundingClientRect().top > c.getBoundingClientRect().top - 20) $("toNew").hidden = true; $("toPrev").hidden = $("toEnd").hidden || !before1() && $("older").hidden };
+/* The person's last message above the top of the window. */
+const before1 = () => { const top = $("chat").getBoundingClientRect().top; return [...$("msgs").children].filter(e => e.classList.contains("me") && e.getBoundingClientRect().top < top + 58).pop() };
+let seek = false;
+function toPrev() { const e = before1(); if (e) { seek = false; return e.scrollIntoView({block: "start", behavior: "smooth"}) } seek = !$("older").hidden; if (seek) $("older").click() }          // not among those that were loaded: load more, and then go
+$("toPrev").addEventListener("click", toPrev);
 $("chat").addEventListener("scroll", ends, {passive: true});
 $("toEnd").addEventListener("click", () => $("chat").scrollTo({top: $("chat").scrollHeight, behavior: "smooth"}));
 $("toNew").addEventListener("click", () => { $("toNew").hidden = true; $("chat").querySelector(".new")?.scrollIntoView({block: "start", behavior: "smooth"}) });
@@ -553,7 +558,25 @@ async function send(how = "send") {
   finally { $("send").disabled = false }
 }
 $("f").addEventListener("submit", e => { e.preventDefault(); send() });
-$("tx").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); return sendNow() } if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } });
+/* "/" at the start opens the commands of the session. Choosing one writes it; nothing is sent. */
+const COM = new Map(); let comAt = 0;
+function comShow() {
+  const m = /^\/([\w:.-]*)$/.exec($("tx").value), k = cur.host + "/" + cur.key, L = $("cmds"); if (!m || !cur.key) return void (L.hidden = true);
+  if (!COM.has(k)) { COM.set(k, null); ask("commands", {key: cur.key}).then(r => { COM.set(k, r); comShow() }, () => COM.delete(k)) }
+  const w = m[1].toLowerCase(), all = (COM.get(k) || []).filter(c => c.name.toLowerCase().includes(w)); all.sort((a, b) => !a.name.toLowerCase().startsWith(w) - !b.name.toLowerCase().startsWith(w));
+  comAt = 0; L.replaceChildren(...all.slice(0, 60).map((c, n) => el("button", {type: "button", role: "option", "aria-selected": String(!n), onclick: () => comPick(c.name)}, el("b", {text: "/" + c.name}), c.what ? flow(el("span", {text: T(c.what)})) : null))); L.hidden = !all.length;
+}
+function comPick(n) { $("tx").value = "/" + n + " "; $("cmds").hidden = true; $("tx").focus() }
+function comKey(e) {
+  const L = $("cmds"), all = [...L.children]; if (L.hidden || e.isComposing) return false;
+  if (e.key === "Escape") L.hidden = true;
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") { all[comAt].setAttribute("aria-selected", "false"); comAt = (comAt + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length; all[comAt].setAttribute("aria-selected", "true"); all[comAt].scrollIntoView({block: "nearest"}) }
+  else if (e.key === "Tab" || e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && $("tx").value !== all[comAt].firstChild.textContent) all[comAt].click();
+  else return false;
+  e.preventDefault(); return true;
+}
+$("tx").addEventListener("input", comShow); $("tx").addEventListener("blur", () => setTimeout(() => $("cmds").hidden = true, 200));
+$("tx").addEventListener("keydown", e => { if (comKey(e)) return; if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); return sendNow() } if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } });
 $("stop").addEventListener("click", () => quiet(act("stop", {key: cur.key})));
 /* Files on their way: shown as chips with a small picture, sent with the message. "up" uploads one and returns {path}. */
 function tray(up) {
