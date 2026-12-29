@@ -146,3 +146,8 @@ body:not(.in) .main,body.in .side{display:none}.main{margin:0;border-radius:0;pa
 *{scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
 .sort{display:flex;gap:3px;background:var(--hover);border-radius:11px;padding:3px;margin-bottom:14px}.sort button{flex:1;min-width:0;padding:5px 4px;border-radius:8px;font-size:14px;color:var(--soft)}.sort button[aria-pressed=true]{background:var(--paper);color:var(--ink);font-weight:600}
 #ttl.can{cursor:pointer}#ttl.can:hover{text-decoration:underline;text-decoration-color:var(--edge);text-underline-offset:5px}
+.pickbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pickbar input{flex:1 1 180px;border:1px solid var(--edge);border-radius:10px;padding:8px 12px;background:var(--paper)}
+.set details{border-top:1px solid var(--line)}.set summary{cursor:pointer;padding:14px 2px;font-weight:600}.count{color:var(--soft);font-weight:400;font-size:14px}
+.conf .key{color:var(--soft);opacity:.8;font-family:ui-monospace,monospace;font-size:12px;text-align:start;overflow-wrap:anywhere}.conf>input{width:min(240px,100%);border:1px solid var(--edge);border-radius:10px;padding:7px 10px;background:var(--paper)}.conf>input[type=number]{width:120px}
+.conf.wide{flex-wrap:wrap}.conf.wide>div:first-child{flex:1 1 100%}.conf.wide>input,.area{flex:1 1 240px}.area{display:flex;gap:8px;align-items:flex-end}.area textarea{flex:1;min-width:0;border:1px solid var(--edge);border-radius:10px;padding:8px 10px;background:var(--paper);font:13px/1.5 ui-monospace,monospace;resize:vertical}
+.quiet{border-color:transparent!important;color:var(--soft)}.outs{display:flex;flex-wrap:wrap;gap:8px;padding:8px 0}a.sm{text-decoration:none;color:inherit}

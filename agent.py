@@ -1884,6 +1884,179 @@ def m_replace(a):
     return {}
 
 
+# ---- settings of Claude Code, Codex and Grok Build ---------------------------------------------------------
+
+HIDE = "\u2022" * 6          # stands for a secret: it is never sent out, and sent back it means "as it was"
+SECRET_NAME = re.compile(r"(api_?key|token(?!s)|secret|passw|credential|cookie|authorization|private)", re.I)
+
+
+def conf_file(tool):
+    p = {"claude": os.path.join(HOME, ".claude/settings.json"), "codex": os.path.join(codex_home(), "config.toml"),
+         "grok": os.path.join(os.environ.get("GROK_HOME") or os.path.join(HOME, ".grok"), "config.toml")}.get(tool)
+    if not p:
+        raise Refused("פעולה לא מוכרת.")
+    return os.path.realpath(p)
+
+
+def conf_read(tool):
+    """(the file's text, what it says)"""
+    p = conf_file(tool)
+    try:
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return "", {}
+    try:
+        if tool == "claude":
+            d = json.loads(text) if text.strip() else {}
+        else:
+            try:
+                import tomllib
+            except ImportError:
+                raise Refused("כדי לערוך את ההגדרות האלה צריך Python 3.11 ומעלה במחשב הזה.")
+            d = tomllib.loads(text)
+    except ValueError:
+        raise Refused("קובץ ההגדרות במחשב הזה לא תקין, ולכן לא נגעתי בו.")
+    if not isinstance(d, dict):
+        raise Refused("קובץ ההגדרות במחשב הזה לא תקין, ולכן לא נגעתי בו.")
+    return text, d
+
+
+def hidden(v, name=""):
+    if isinstance(v, dict):
+        return {k: hidden(x, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [hidden(x, name) for x in v]
+    return HIDE if isinstance(v, str) and v and (SECRET_NAME.search(name) or SECRET_TEXT.search(v)) else str(v) if isinstance(v, (datetime.date, datetime.time)) else v
+
+
+def unhidden(v, was):
+    if isinstance(v, dict):
+        return {k: unhidden(x, was.get(k) if isinstance(was, dict) else None) for k, x in v.items()}
+    if isinstance(v, list):
+        return [unhidden(x, was[i] if isinstance(was, list) and i < len(was) else None) for i, x in enumerate(v)]
+    if v == HIDE:
+        if was is None:
+            raise Refused("צריך לכתוב את הערך המלא.")
+        return was
+    return v
+
+
+def m_conf(a):
+    tool = a["tool"]
+    exe = claude_exe() if tool == "claude" else shutil.which(tool)
+    return {"on": bool(exe and os.path.exists(exe)), "path": conf_file(tool).replace(HOME, "~", 1), "values": hidden(conf_read(tool)[1])}
+
+
+def put(d, path, v, clear):
+    """A copy of d with one value changed. Tables left empty go too."""
+    d = dict(d)
+    if len(path) == 1:
+        d.pop(path[0], None)
+        if not clear:
+            d[path[0]] = v
+        return d
+    sub = d.get(path[0], {})
+    if not isinstance(sub, dict):
+        raise Refused("אי אפשר לשנות את ההגדרה הזו מכאן.")
+    sub = put(sub, path[1:], v, clear)
+    if sub or not clear:
+        d[path[0]] = sub
+    else:
+        d.pop(path[0], None)
+    return d
+
+
+def toml(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(v, list):
+        return "[" + ", ".join(toml(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{toml_key(k)} = {toml(x)}" for k, x in v.items()) + " }" if v else "{}"
+    raise Refused("הערך לא מתאים להגדרה הזו.")
+
+
+def toml_key(k):
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
+
+
+def toml_put(text, d, path, v, clear):
+    """Change one line of a TOML file and leave the rest, comments too, as it is. Tried in the ways a value can be
+    written; the one whose result reads exactly as wanted is taken, and when there is none nothing is changed."""
+    import tomllib
+    want, lines, tries = put(d, path, v, clear), text.split("\n"), []
+
+    def norm(x):
+        return {k: norm(y) for k, y in x.items() if not (isinstance(y, dict) and not norm(y))} if isinstance(x, dict) else x
+    head = [(i, m.group(1).strip()) for i, l in enumerate(lines) if (m := re.match(r"\s*\[(?!\[)(.+)\]\s*(#.*)?$", l))]
+    first = next((i for i, l in enumerate(lines) if re.match(r"\s*\[", l)), len(lines))
+    for cut in range(len(path) - 1, -1, -1):          # [a.b] c = , [a] b.c = , a.b.c =
+        table, key = path[:cut], ".".join(toml_key(k) for k in path[cut:])
+        names = {".".join(toml_key(k) for k in table), ".".join(json.dumps(k) for k in table)}
+        spans = [(0, first)] if not table else [(i + 1, next((j for j in range(i + 1, len(lines)) if re.match(r"\s*\[", lines[j])), len(lines))) for i, n in head if re.sub(r"\s*\.\s*", ".", n) in names]
+        for lo, hi in spans:
+            for i in range(lo, hi):
+                if re.match(r"\s*" + re.escape(key) + r"\s*=", lines[i]):
+                    for end in range(i + 1, min(hi, i + 400) + 1):          # a value may go on over several lines
+                        tries.append(lines[:i] + ([] if clear else [f"{key} = {toml(v)}"]) + lines[end:])
+            if not clear and cut == len(path) - 1:
+                at = hi
+                while at > lo and not lines[at - 1].strip():
+                    at -= 1
+                tries.append(lines[:at] + [f"{key} = {toml(v)}"] + lines[at:])
+    if not clear and len(path) > 1:
+        tries.append(lines[:len(lines) - (lines[-1] == "")] + ["", "[" + ".".join(toml_key(k) for k in path[:-1]) + "]", f"{toml_key(path[-1])} = {toml(v)}", ""])
+    for t in tries:
+        try:
+            new = "\n".join(t)
+            if norm(tomllib.loads(new)) == norm(want):
+                return new
+        except ValueError:
+            continue
+    raise Refused("אי אפשר לשנות את ההגדרה הזו מכאן.")
+
+
+def m_conf_set(a):
+    """Change one setting. What was there is kept in a backup beside the agent's own files."""
+    tool, path, clear = a["tool"], a["path"], bool(a.get("clear"))
+    if not isinstance(path, list) or not 1 <= len(path) <= 6 or not all(isinstance(k, str) and 0 < len(k) <= 200 for k in path) or len(json.dumps(a.get("value"))) > 20000:
+        raise Refused("הבקשה לא תקינה.")
+    with lock_of("conf-" + tool):
+        p = conf_file(tool)
+        text, d = conf_read(tool)
+        was = d
+        for k in path:
+            was = was.get(k) if isinstance(was, dict) else None
+        v = None if clear else unhidden(a["value"], was)
+        new = json.dumps(put(d, path, v, clear), indent=2, ensure_ascii=False) + "\n" if tool == "claude" else toml_put(text, d, path, v, clear)
+        if new == text:
+            return {"value": hidden(v, path[-1])}
+        keep = os.path.join(STATE, "conf-bak")
+        os.makedirs(keep, mode=0o700, exist_ok=True)
+        if text:
+            b = os.path.join(keep, f"{tool}-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}")
+            with os.fdopen(os.open(b, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                f.write(text)
+            for old in sorted(glob.glob(os.path.join(glob.escape(keep), tool + "-*")))[:-20]:
+                os.remove(old)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with os.fdopen(os.open(p + ".cw", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", newline="") as f:
+            f.write(new)
+        if os.path.exists(p):
+            shutil.copymode(p, p + ".cw")
+        with open(p, encoding="utf-8") if os.path.exists(p) else open(os.devnull) as f:
+            if f.read() != text:          # the tool itself wrote to it meanwhile
+                os.remove(p + ".cw")
+                raise Refused("הקובץ השתנה בזמן השמירה. אפשר לנסות שוב.")
+        os.replace(p + ".cw", p)
+    return {"value": hidden(v, path[-1])}
+
+
 # ---- protocol -------------------------------------------------------------------------------------------
 
 METHODS = {k[2:]: v for k, v in list(globals().items()) if k.startswith("m_") and callable(v)}

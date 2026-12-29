@@ -10,7 +10,7 @@ Who gets in, in this order:
      stable ID is in config.json. No proxy stands in front, so the address is the real one.
      Any doubt (whois fails, unknown node) closes the door.
   3. The person: the owner's account (email and password, or Google), or a key registered from that same
-     computer (passkey, or the phone app's key). There is one account. It can be created without a code only on a
+     computer (with a one-time code, or by the phone app's key). There is one account. It can be created without a code only on a
      server where nobody has registered yet; later, only by a person who is signed in or has a one-time code.
 An address of the owner's own ("address", off by default) opens a second door for devices outside the private network:
   1. It listens on 127.0.0.1 only. The owner points a reverse proxy or a tunnel there, and that one holds the certificate.
@@ -23,6 +23,7 @@ session name.
 """
 import asyncio
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -35,12 +36,7 @@ import sys
 import time
 from types import SimpleNamespace
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
-from webauthn import (generate_authentication_options, generate_registration_options, options_to_json,
-                      verify_authentication_response, verify_registration_response)
-from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
-from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor,
-                                      ResidentKeyRequirement, UserVerificationRequirement)
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.environ.get("SWAIPI_DIR") or os.path.expanduser("~/.config/swaipi")
@@ -67,18 +63,18 @@ HOST = f"{NAME}:{PORT}" if NET else place(CONF["url"]).host
 ORIGIN = "https://" + HOST
 MAIN = SimpleNamespace(name=NAME, host=HOST, origin=ORIGIN, out=not NET)
 COOKIE = "__Host-swaipi"
-LOGIN_S = 7 * 86400          # a sign-in lasts a week, and ends after 24 hours without use
-IDLE_S = 86400
+LOGIN_S = 365 * 86400          # a browser that came in stays in, and is out after 90 days without use
+IDLE_S = 90 * 86400
 CODE_S = 600
 CODE_TRIES = 5
 WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 ACTIONS = {"review_scopes", "send", "now", "commands", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
-           "codex_use"}
+           "codex_use", "conf", "conf_set"}
 SLOW = {"limits": 60, "usage": 120, "usage_all": 400, "model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
 
 
@@ -107,7 +103,12 @@ def sha(x):
     return hashlib.sha256(x.encode()).hexdigest()
 
 
-KEYS = load("passkeys.json", [])          # {node, id, key, count, added, seen}
+KEYS = load("passkeys.json", [])          # {node, id, kind, added, seen}: "device" is the phone app, with its key; "browser" came in with a code
+for _k in KEYS:
+    if not _k.get("kind"):          # until 0.20 this was a passkey, which asked for a fingerprint: now only a mark of a browser that is in
+        _k["kind"] = "browser"
+        _k.pop("key", None)
+        _k.pop("count", None)
 LOGINS = load("logins.json", {})          # sha(token) -> {node, cred, start, seen}
 GROUPS = {**{"names": {}, "in": {}, "parent": {}}, **load("groups.json", {})}          # projects and parents, see group_do()
 LABELS = load("labels.json", {})          # "host/key" -> its fixed name: shown on the site, and given back when Claude changes it
@@ -254,7 +255,7 @@ async def gate(req, handler):
     except web.HTTPException as e:
         r = web.Response(status=e.status, text=e.reason)
     if not r.prepared:
-        r.headers.update(SECURITY)
+        r.headers.update({k: v for k, v in SECURITY.items() if k != "Cache-Control" or k not in r.headers})
     return r
 
 
@@ -316,7 +317,7 @@ async def gate_out(req, handler):
             return await handler(req)
         if req.method == "GET" and req.path == "/api/me":
             return web.json_response({"in": False, "known": False, "computer": "", "account": False, "password": False, "fresh": False,
-                                      "open": False, "google": False, "enrolled": False})
+                                      "open": False, "google": False})
         if req.method == "GET" and req.path == "/api/google/back":          # the phone app's sign-in ends in the system's browser, which has no secret
             req["node"] = ("", "browser")
             return await handler(req)
@@ -340,7 +341,7 @@ async def gate_out(req, handler):
     except (ValueError, TypeError, AttributeError, KeyError):
         r = bad("הבקשה לא תקינה.")
     if not r.prepared:
-        r.headers.update(SECURITY)
+        r.headers.update({k: v for k, v in SECURITY.items() if k != "Cache-Control" or k not in r.headers})
     return r
 
 
@@ -420,65 +421,24 @@ def challenge(req, kind):
 
 
 async def me(req):
-    return web.json_response({"in": bool(login_of(req)), "known": True, "computer": req["node"][1], "account": bool(ACCOUNT),
-                              "password": "hash" in ACCOUNT, "fresh": fresh(), "open": fresh(), "google": bool(GKEYS),
-                              "enrolled": any(k["node"] == req["node"][0] and k.get("kind") != "device" for k in KEYS)})
+    on = login_of(req)
+    r = web.json_response({"in": bool(on), "known": True, "computer": req["node"][1], "account": bool(ACCOUNT),
+                              "password": "hash" in ACCOUNT, "fresh": fresh(), "open": fresh(), "google": bool(GKEYS)})
+    if on:
+        r.set_cookie(COOKIE, req.cookies[COOKIE], max_age=LOGIN_S, path="/", secure=True, httponly=True, samesite="Strict")
+    return r
 
 
-async def enrol_start(req):
+async def code_in(req):
+    """A one-time code lets a browser in, and it stays in. Nothing is asked of the person: no fingerprint, no face, no PIN."""
     if not take_code((await req.json()).get("code", ""), req):
         log("wrong code", req["node"][1])
         await asyncio.sleep(1)
         return bad("הקוד שגוי או שפג תוקפו.", 403)
-    o = generate_registration_options(
-        rp_id=at(req).name, rp_name="Swaipi", user_name=req["node"][1], user_display_name=req["node"][1],
-        user_id=hashlib.sha256(req["node"][0].encode()).digest(),
-        authenticator_selection=AuthenticatorSelectionCriteria(
-            resident_key=ResidentKeyRequirement.PREFERRED, user_verification=UserVerificationRequirement.REQUIRED))
-    CHALLENGES[req["node"][0]] = ("enrol", o.challenge, time.monotonic())
-    return web.Response(text=options_to_json(o), content_type="application/json")
-
-
-async def enrol_finish(req):
-    try:
-        v = verify_registration_response(credential=await req.json(), expected_challenge=challenge(req, "enrol"),
-                                         expected_rp_id=at(req).name, expected_origin=at(req).origin, require_user_verification=True)
-    except Exception as e:
-        log("enrol failed", req["node"][1], type(e).__name__)
-        return bad("ההרשמה לא הושלמה. צריך קוד חדש.", 403)
-    cid = bytes_to_base64url(v.credential_id)
-    KEYS.append({"node": req["node"][0], "id": cid, "key": bytes_to_base64url(v.credential_public_key),
-                 "count": v.sign_count, "added": int(time.time()), "seen": int(time.time())})
+    k = {"node": req["node"][0], "id": secrets.token_urlsafe(24), "kind": "browser", "added": int(time.time()), "seen": int(time.time())}
+    KEYS.append(k)
     save("passkeys.json", KEYS)
-    log("enrolled", req["node"][1])
-    return set_login(req, cid)
-
-
-async def login_start(req):
-    mine = [k for k in KEYS if k["node"] == req["node"][0] and k.get("kind") != "device"]
-    if not mine:
-        return bad("המכשיר הזה עוד לא נרשם.", 403)
-    o = generate_authentication_options(
-        rp_id=at(req).name, user_verification=UserVerificationRequirement.REQUIRED,
-        allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(k["id"])) for k in mine])
-    CHALLENGES[req["node"][0]] = ("login", o.challenge, time.monotonic())
-    return web.Response(text=options_to_json(o), content_type="application/json")
-
-
-async def login_finish(req):
-    try:
-        cred = await req.json()
-        k = next(k for k in KEYS if k["id"] == cred["id"] and k["node"] == req["node"][0] and k.get("kind") != "device")
-        v = verify_authentication_response(
-            credential=cred, expected_challenge=challenge(req, "login"), expected_rp_id=at(req).name, expected_origin=at(req).origin,
-            credential_public_key=base64url_to_bytes(k["key"]), credential_current_sign_count=k["count"],
-            require_user_verification=True)
-    except Exception as e:
-        log("sign-in failed", req["node"][1], type(e).__name__)
-        return bad("הכניסה נכשלה. אפשר לנסות שוב.", 403)
-    k["count"], k["seen"] = v.new_sign_count, int(time.time())
-    save("passkeys.json", KEYS)
-    log("signed in", req["node"][1])
+    log("entered with a code", req["node"][1])
     return set_login(req, k["id"])
 
 
@@ -1356,6 +1316,156 @@ async def join_do(d, a, node):
     return {"ok": True, "r": r}
 
 
+# ---- settings of the tools: what exists, and what fits ---------------------------------------------------------
+# static/catalog.json is made from the makers' own references. An action is passed on only for a setting that is in it.
+
+with open(os.path.join(HERE, "static", "catalog.json"), encoding="utf-8") as _f:
+    CATALOG = json.load(_f)
+FITS = {"bool": lambda v, x: isinstance(v, bool), "num": lambda v, x: isinstance(v, (int, float)) and not isinstance(v, bool),
+        "str": lambda v, x: isinstance(v, str) and len(v) <= 8000, "enum": lambda v, x: v in x["e"],
+        "list": lambda v, x: isinstance(v, list) and all(isinstance(i, str) for i in v),
+        "map": lambda v, x: isinstance(v, dict) and all(isinstance(i, str) for i in v.values()), "json": lambda v, x: v is not None}
+
+
+def conf_ok(a):
+    """The request for the agent, or an error text."""
+    x = next((x for x in CATALOG.get(a.get("tool"), []) if x["k"] == a.get("key")), None)
+    if not x:
+        return "ההגדרה לא מוכרת."
+    if not a.get("clear") and not FITS[x["t"]](a.get("value"), x):
+        return "הערך לא מתאים להגדרה הזו."
+    return {"tool": a["tool"], "path": x["k"].split("."), "clear": bool(a.get("clear")), "value": a.get("value")}
+
+
+# ---- API keys and their costs, for the accounts that have an API ------------------------------------------------
+# With an admin key of the organization, which the owner makes at each maker. It is kept in admin.json on this server,
+# goes only to its maker, and is never sent back to a page.
+
+ADMIN = load("admin.json", {})          # provider -> key
+API = {"anthropic": "https://api.anthropic.com/v1/organizations", "openai": "https://api.openai.com/v1/organization", "xai": "https://management-api.x.ai"}
+
+
+class ApiError(Exception):
+    pass
+
+
+async def api_call(p, method, path, key=None, **kw):
+    key = key or ADMIN.get(p)
+    if not key:
+        raise ApiError("אין מפתח ניהול.")
+    h = {"x-api-key": key, "anthropic-version": "2023-06-01"} if p == "anthropic" else {"Authorization": "Bearer " + key}
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=25)) as s, s.request(method, API[p] + path, headers={**h, "User-Agent": "swaipi"}, allow_redirects=False, **kw) as r:
+            d = await r.json(content_type=None) if r.status != 204 else {}
+            if r.status in (401, 403):
+                raise ApiError("המפתח לא מתאים. צריך מפתח ניהול של הארגון.")
+            if r.status >= 300 or not isinstance(d, dict):
+                log("api", p, r.status)
+                raise ApiError("הספק לא קיבל את הבקשה.")
+            return d
+    except (OSError, ValueError, asyncio.TimeoutError):
+        raise ApiError("אין תשובה מהספק.")
+    except ClientError:
+        raise ApiError("אין תשובה מהספק.")
+
+
+async def pages(p, path, items, more, limit=20, **q):
+    """All the items of a list that comes in pages."""
+    out = []
+    for _ in range(limit):
+        d = await api_call(p, "GET", path, params={k: str(v) for k, v in q.items() if v is not None})
+        out += d.get(items) or []
+        n = more(d)
+        if not n:
+            break
+        q.update(n)
+    return out
+
+
+async def xai_team():
+    d = await api_call("xai", "GET", "/auth/management-keys/validation")
+    t = d.get("scopeId") if d.get("scope") == "SCOPE_TEAM" else d.get("teamId")
+    if not t:
+        raise ApiError("המפתח לא מתאים. צריך מפתח ניהול של הארגון.")
+    return seg(t)
+
+
+def seg(x):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,120}", str(x)):
+        raise ApiError("הבקשה לא תקינה.")
+    return str(x)
+
+
+def cents(x):
+    try:
+        return round(float(x or 0) / 100, 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+async def api_keys_of(p):
+    """[{id, name, mask, on, used, group, can}]: can = "turn" (off and on again) or "delete" (for good)"""
+    if p == "anthropic":
+        l = await pages(p, "/api_keys", "data", lambda d: {"after_id": d.get("last_id")} if d.get("has_more") else None, limit=100)
+        return [{"id": k["id"], "name": k.get("name"), "mask": k.get("partial_key_hint"), "on": k.get("status") == "active", "used": None, "group": "", "can": "turn"} for k in l if k.get("status") in ("active", "inactive")]
+    if p == "openai":
+        nx = lambda d: {"after": d.get("last_id")} if d.get("has_more") else None
+        out = []
+        for pr in await pages(p, "/projects", "data", nx, limit=100):
+            for k in await pages(p, f"/projects/{seg(pr['id'])}/api_keys", "data", nx, limit=100):
+                out.append({"id": k["id"], "name": k.get("name"), "mask": k.get("redacted_value"), "on": True, "used": k.get("last_used_at"), "group": pr.get("name") or "", "project": pr["id"], "can": "delete"})
+        return out
+    t = await xai_team()
+    l = await pages(p, f"/auth/teams/{t}/api-keys", "apiKeys", lambda d: {"paginationToken": d["paginationToken"]} if d.get("paginationToken") else None, pageSize=100)
+    return [{"id": k.get("apiKeyId"), "name": k.get("name"), "mask": k.get("redactedApiKey"), "on": str(k.get("disabled")).lower() != "true", "used": None, "group": "", "can": "turn"} for k in l]
+
+
+async def api_cost(p):
+    """US dollars since the first of this month (UTC)."""
+    n = time.gmtime()
+    first = calendar.timegm((n.tm_year, n.tm_mon, 1, 0, 0, 0))
+    if p == "anthropic":
+        l = await pages(p, "/cost_report", "data", lambda d: {"page": d.get("next_page")} if d.get("has_more") else None, starting_at=time.strftime("%Y-%m-01T00:00:00Z", n), limit=31)
+        return round(sum(cents(x.get("amount")) for b in l for x in b.get("results") or []), 2)
+    if p == "openai":
+        l = await pages(p, "/costs", "data", lambda d: {"page": d.get("next_page")} if d.get("has_more") else None, start_time=first, limit=31)
+        return round(sum(float((x.get("amount") or {}).get("value") or 0) for b in l for x in b.get("results") or []), 2)
+    d = await api_call(p, "GET", f"/v1/billing/teams/{await xai_team()}/postpaid/invoice/preview")
+    return cents(((d.get("coreInvoice") or {}).get("totalWithCorr") or {}).get("val"))
+
+
+async def api_do(a, who):
+    do, p = a.get("do"), a.get("p")
+    if do == "list":
+        return {x: x in ADMIN for x in API}
+    if p not in API:
+        raise ApiError("הבקשה לא תקינה.")
+    if do == "set":
+        k = str(a.get("key") or "").strip()
+        if not re.fullmatch(r"[\x21-\x7e]{20,400}", k):
+            raise ApiError("המפתח לא תקין.")
+        await api_call(p, "GET", {"anthropic": "/api_keys?limit=1", "openai": "/projects?limit=1", "xai": "/auth/management-keys/validation"}[p], key=k)
+        ADMIN[p] = k
+        save("admin.json", ADMIN)
+    elif do == "forget":
+        ADMIN.pop(p, None)
+        save("admin.json", ADMIN)
+    elif do == "keys":
+        return await api_keys_of(p)
+    elif do == "cost":
+        return {"usd": await api_cost(p)}
+    elif do == "turn" and p == "anthropic":
+        await api_call(p, "POST", "/api_keys/" + seg(a["id"]), json={"status": "active" if a.get("on") else "inactive"})
+    elif do == "turn" and p == "xai":
+        await api_call(p, "PUT", "/auth/api-keys/" + seg(a["id"]), json={"apiKey": {"disabled": not a.get("on")}, "fieldMask": "disabled"})
+    elif do == "delete" and p == "openai":
+        await api_call(p, "DELETE", f"/projects/{seg(a['project'])}/api_keys/{seg(a['id'])}")
+    else:
+        raise ApiError("הבקשה לא תקינה.")
+    log(who, "api", do, p)
+    return {}
+
+
 # ---- choices that follow the person to every computer -----------------------------------------------------
 
 PREFS = load("prefs.json", {})
@@ -1805,12 +1915,24 @@ async def act(c, d):
         return await split_do(d, a, node)
     if m in ("review_start", "review_close") and d.get("host") in AGENTS:
         return await review_do(d, a, node)
+    if m == "catalog":
+        lang = a.get("lang") if a.get("lang") in ("he", "en", "fr") else "en"
+        return {"ok": True, "r": [{**{k: v for k, v in x.items() if k not in ("he", "en", "fr")}, "name": x.get(lang, [None])[0], "what": x.get(lang, [None, None])[1]} for x in CATALOG.get(a.get("tool"), [])]}
+    if m == "api":
+        try:
+            return {"ok": True, "r": await api_do(a, node[1])}
+        except ApiError as e:
+            return {"ok": False, "err": str(e)}
+    if m == "conf_set":
+        a = conf_ok(a)
+        if isinstance(a, str):
+            return {"ok": False, "err": a}
     if m not in ACTIONS or d.get("host") not in AGENTS:
         return {"ok": False, "err": "פעולה לא מוכרת."}
     if m == "upload" and len(a.get("data", "")) > MAX_FILE * 4 // 3 + 4:
         return {"ok": False, "err": "הקובץ גדול מדי. אפשר לצרף עד 10MB."}
-    if m not in ("keys", "folders", "agents", "conn", "login_state", "commands", "limits", "usage", "usage_all"):
-        log(node[1], m, d["host"], str(a.get("key") or a.get("do") or a.get("tool") or a.get("name") or "")[:60].replace("\n", " "))
+    if m not in ("keys", "folders", "agents", "conn", "login_state", "commands", "limits", "usage", "usage_all", "conf"):
+        log(node[1], m, d["host"], str(a.get("key") or m == "conf_set" and a["tool"] + " " + ".".join(a["path"]) or a.get("do") or a.get("tool") or a.get("name") or "")[:60].replace("\n", " "))
     r = await AGENTS[d["host"]].call(m, a, SLOW.get(m, 30))
     c.kick.set()
     return {k: r[k] for k in ("ok", "r", "err") if k in r}
@@ -1876,7 +1998,7 @@ def page(name, kind):
 
 def icon(name):
     async def h(req):
-        return web.FileResponse(os.path.join(HERE, "static", name))
+        return web.FileResponse(os.path.join(HERE, "static", name), headers={"Cache-Control": "private, max-age=604800"} if name.endswith(".webp") else None)
     return h
 
 
@@ -1947,11 +2069,11 @@ async def main():
         web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
         *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
         web.get("/ws", ws), web.get("/api/me", me), web.post("/api/logout", logout),
-        web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
+        web.post("/api/code", code_in),
         web.post("/api/open", open_door), web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
         web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),
-        web.post("/api/login/start", login_start), web.post("/api/device/enrol", device_enrol),
-        web.post("/api/device/start", device_start), web.post("/api/quick", quick), web.post("/api/device/finish", device_finish), web.post("/api/login/finish", login_finish)]
+        web.post("/api/device/enrol", device_enrol),
+        web.post("/api/device/start", device_start), web.post("/api/quick", quick), web.post("/api/device/finish", device_finish)]
     outer = web.Application(middlewares=[gate_out], client_max_size=64 << 10)
     outer.add_routes([*routes, web.post("/api/know", know)])
     OUT["run"] = web.AppRunner(outer, access_log=None)

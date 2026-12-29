@@ -30,8 +30,6 @@ const lookPick = () => { const s = el("select", {class: "lang", "aria-label": T(
 $("doorLang").append(langPick());
 
 /* ---- sign-in ---- */
-const b2u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const u2b = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   const d = await r.json().catch(() => ({err: T("אין גישה מהמכשיר הזה.")}));
@@ -39,7 +37,7 @@ async function api(path, body) {
   return d;
 }
 function doorErr(e) {
-  $("doorErr").textContent = e.name === "NotAllowedError" ? T("הכניסה בוטלה או שלא אושרה בזמן. אפשר לנסות שוב.") : /[א-ת]/.test(e.message) ? T(e.message) : T("הכניסה נכשלה. אפשר לנסות שוב.");
+  $("doorErr").textContent = /[א-ת]/.test(e.message) ? T(e.message) : T("הכניסה נכשלה. אפשר לנסות שוב.");
   $("doorErr").hidden = false;
 }
 let me = null;
@@ -51,9 +49,8 @@ function doorShow(way) {
   $("doorText").textContent = T(fresh ? "השרת הזה חדש. החשבון הראשון הוא של בעל השרת, והוא נשמר רק כאן." : know || reset || way === "code" ? "את הקוד מקבלים באתר, במחשב שכבר מחובר: הגדרות > חיבור טלפון, או בשרת עצמו עם server.py code." : has ? "" : "עוד לא הוגדרו כאן אימייל וסיסמה. אפשר להגדיר אותם אחרי הכניסה, בהגדרות.");
   $("acct").hidden = !(fresh || reset || way === "in" && me.password); $("codeRow").hidden = !reset; $("pcode").required = reset;
   $("acctGo").textContent = T(fresh ? "יצירת חשבון" : reset ? "שמירה וכניסה" : "כניסה"); $("pass").autocomplete = fresh || reset ? "new-password" : "current-password"; $("pass").minLength = fresh || reset ? 10 : 0;
-  $("enrol").hidden = way !== "code" && !know; $("google").hidden = !(me.google && (fresh || way === "in" && has)); $("login").hidden = !(way === "in" && me.enrolled);
-  $("login").className = me.password || me.google && has ? "alt" : "go";
-  $("forgot").hidden = !(way === "in" && me.password); $("useCode").hidden = way !== "in" || me.known === false; $("doorBack").hidden = !(way === "reset" || way === "code" && (me.account || me.enrolled));
+  $("enrol").hidden = way !== "code" && !know; $("google").hidden = !(me.google && (fresh || way === "in" && has));
+  $("forgot").hidden = !(way === "in" && me.password); $("useCode").hidden = way !== "in" || me.known === false; $("doorBack").hidden = !(way === "reset" || way === "code" && me.account);
 }
 async function door() {
   $("app").hidden = true;
@@ -62,7 +59,7 @@ async function door() {
   if (me && me.in) { $("door").hidden = true; $("app").hidden = false; connect(); return }
   $("door").hidden = false; if (!me) return;
   if (me.known === false) return doorShow("know");
-  doorShow(me.fresh ? "new" : me.account || me.enrolled ? "in" : "code");
+  doorShow(me.fresh ? "new" : me.account ? "in" : "code");
   const g = new URLSearchParams(location.search).get("g"); if (g) { history.replaceState(null, "", "/"); doorErr(new Error(g === "other" ? "חשבון Google הזה לא מחובר לשרת הזה." : "הכניסה עם Google לא הושלמה. אפשר לנסות שוב.")) }
 }
 const goGoogle = async link => { location.assign((await api("/api/google/start", {link})).url) };
@@ -79,24 +76,7 @@ $("enrol").addEventListener("submit", async e => {
   e.preventDefault(); $("doorErr").hidden = true;
   try {
     if ($("door").dataset.way === "know") { await api("/api/know", {code: $("code").value}); $("code").value = ""; return await door() }
-    const o = await api("/api/enrol/start", {code: $("code").value});
-    o.challenge = u2b(o.challenge); o.user.id = u2b(o.user.id);
-    o.excludeCredentials = (o.excludeCredentials || []).map(c => ({...c, id: u2b(c.id)}));
-    const c = await navigator.credentials.create({publicKey: o});
-    await api("/api/enrol/finish", {id: c.id, rawId: b2u(c.rawId), type: c.type, response: {
-      clientDataJSON: b2u(c.response.clientDataJSON), attestationObject: b2u(c.response.attestationObject)}});
-    door();
-  } catch (x) { doorErr(x) }
-});
-$("login").addEventListener("click", async () => {
-  $("doorErr").hidden = true;
-  try {
-    const o = await api("/api/login/start", {});
-    o.challenge = u2b(o.challenge); o.allowCredentials = (o.allowCredentials || []).map(c => ({...c, id: u2b(c.id)}));
-    const c = await navigator.credentials.get({publicKey: o}), r = c.response;
-    await api("/api/login/finish", {id: c.id, rawId: b2u(c.rawId), type: c.type, response: {
-      clientDataJSON: b2u(r.clientDataJSON), authenticatorData: b2u(r.authenticatorData), signature: b2u(r.signature),
-      userHandle: r.userHandle ? b2u(r.userHandle) : null}});
+    await api("/api/code", {code: $("code").value}); $("code").value = "";
     door();
   } catch (x) { doorErr(x) }
 });
@@ -807,6 +787,85 @@ async function drawAccount(S, no) {
     ...(a.inside ? [row(T("כתובת משלך"), a.url || T("כניסה גם בלי Tailscale"), a.on && b("בדיקה", testAddress), a.on && b("מכשיר חדש", () => phone(true)), a.url && b("שינוי", () => setAddress(a)), sw(T("כתובת משלך"), a.on, v => v && !a.url ? setAddress(a) : turnAddress(a.url, v)))] : []));
 }
 
+/* ---- the tools: their settings, plans and API keys ---- */
+const TOOL = {claude: ["Claude Code"], codex: ["Codex"], grok: ["Grok Build"]}, confAt = {tool: "claude", host: null}, CAT = new Map();
+const out = (text, href) => el("a", {class: "sm", href, target: "_blank", rel: "noopener noreferrer", text: T(text) + " ↗"});
+const GROUPS = [["model", "מודל ותשובות"], ["permissions", "הרשאות ואבטחה"], ["remote", "התראות ושליטה מרחוק"], ["look", "תצוגה ועריכה"], ["memory", "זיכרון ושיחות"], ["tools", "כלים ותוספים"], ["other", "שונות"], ["flags", "דגלים פנימיים, לניסויים"]];
+/* What is kept only at the maker, and has no file here */
+const AWAY = {claude: [["כללי", "https://claude.ai/settings/general"], ["חשבון", "https://claude.ai/settings/account"], ["פרטיות", "https://claude.ai/settings/data-privacy-controls"], ["יכולות", "https://claude.ai/settings/capabilities"], ["מחברים", "https://claude.ai/settings/connectors"], ["שימוש", "https://claude.ai/settings/usage"]],
+  codex: [["ההגדרות של ChatGPT", "https://chatgpt.com/#settings"], ["ההגדרות של Codex", "https://chatgpt.com/codex/settings"], ["Daybreak בארגון", "https://help.openai.com/en/articles/20001531-openai-daybreak-set-up-access-for-your-team"]], grok: [["ההגדרות של Grok", "https://grok.com/"], ["החשבון ב-xAI", "https://accounts.x.ai/"]]};
+const at = (d, k) => k.split(".").reduce((x, p) => x == null || typeof x !== "object" ? undefined : x[p], d);
+async function toolConf() {
+  const no = ++setNo, S = $("set"), tool = confAt.tool, h = hosts.find(x => x.id === confAt.host && x.up) || hosts.find(x => x.id === cur.host && x.up) || hosts.find(x => x.up);
+  const pick = (label, list, v, fn) => el("select", {class: "sm", "aria-label": T(label), onchange: e => { fn(e.target.value); toolConf() }}, list.map(([a, b]) => el("option", {value: a, text: b, selected: a === v})));
+  const find = el("input", {type: "search", placeholder: T("חיפוש הגדרה"), "aria-label": T("חיפוש הגדרה")}), list = el("div", {}, el("p", {class: "n", text: T("קוראים את ההגדרות...")})), where = el("p", {class: "n"});
+  S.replaceChildren(el("div", {}, el("div", {class: "pickbar"}, pick("כלי", Object.entries(TOOL).map(([k, [n]]) => [k, n]), tool, v => confAt.tool = v), hosts.length > 1 && pick("מחשב", hosts.filter(x => x.up).map(x => [x.id, T(x.label)]), h?.id, v => confAt.host = v), find), where), list,
+    el("div", {}, el("h2", {text: T("הגדרות שנמצאות רק באתר של הספק")}), el("div", {class: "outs"}, AWAY[tool].map(([t, u]) => out(t, u)))));
+  if (!h) { list.firstChild.textContent = T("אין כרגע חיבור למחשב הזה"); return void setTimeout(() => here("conf", no) && toolConf(), 2500) }
+  let c, d; try { if (!CAT.has(tool)) CAT.set(tool, await ask("catalog", {tool, lang: LANG})); c = CAT.get(tool); d = await ask("conf", {tool}, h.id) } catch (e) { if (here("conf", no)) list.firstChild.textContent = T(e.message); return }
+  if (!here("conf", no)) return;
+  where.textContent = d.on ? T(`נשמר בקובץ ${"\u2066" + d.path + "\u2069"} במחשב ${T(h.label)}. חלק מההגדרות חלות רק בסשן חדש.`) : T(`${TOOL[tool][0]} לא מותקן במחשב ${T(h.label)}.`); if (!d.on) return void list.replaceChildren();
+  const values = d.values, set = async (x, value, clear = false) => { const r = await act("conf_set", {tool, key: x.k, value, clear}, h.id); let o = values; const p = x.k.split("."); for (const k of p.slice(0, -1)) o = o[k] = o[k] && typeof o[k] === "object" ? o[k] : {}; if (clear) delete o[p.at(-1)]; else o[p.at(-1)] = r.value; toast("נשמר") };
+  const line = x => {
+    const box = el("div", {class: "conf"}), draw = () => {
+      const v = at(values, x.k), on = v !== undefined, name = x.name || x.k, save = async (nv, clear) => { try { await set(x, nv, clear) } catch {} draw() }; let ctl, wide = false;
+      if (x.t === "bool") ctl = sw(name, on ? v === true : x.v === true, async nv => { await set(x, nv); setTimeout(draw) });
+      else if (x.t === "enum") { ctl = el("select", {class: "sm", "aria-label": name, onchange: e => e.target.value === "" ? save(null, true) : save(e.target.value)}, el("option", {value: "", text: T("ברירת מחדל") + (x.v != null ? ` (${x.v})` : "")}), x.e.map(o => el("option", {value: o, text: o})), on && !x.e.includes(v) && el("option", {value: v, text: String(v)})); ctl.value = on ? v : "" }
+      else if (x.t === "num" || x.t === "str") { ctl = el("input", {type: x.t === "num" ? "number" : "text", step: "any", dir: "ltr", "aria-label": name, value: on ? String(v) : "", placeholder: x.v != null ? String(x.v) : "", list: null, onchange: e => { const t = e.target.value.trim(); t === "" ? on && save(null, true) : save(x.t === "num" ? Number(t) : t) }}); wide = x.t === "str" }
+      else { wide = true; const show = x.t === "list" && Array.isArray(v) ? v.join("\n") : x.t === "map" && v ? Object.entries(v).map(([a, b]) => a + "=" + b).join("\n") : on ? JSON.stringify(v, null, 2) : "";
+        const ta = el("textarea", {dir: "ltr", rows: Math.min(8, Math.max(2, show.split("\n").length)), "aria-label": name, placeholder: T(x.t === "list" ? "ערך אחד בכל שורה" : x.t === "map" ? "שם=ערך, אחד בכל שורה" : "JSON"), text: show}); ta.value = show;
+        const b = el("button", {class: "sm", text: T("שמירה"), hidden: true, onclick: () => { const L = ta.value.split("\n").map(l => l.trim()).filter(Boolean); if (!L.length) return void save(null, true);
+          try { save(x.t === "list" ? L : x.t === "map" ? Object.fromEntries(L.map(l => { const i = l.indexOf("="); if (i < 1) throw 0; return [l.slice(0, i).trim(), l.slice(i + 1)] })) : JSON.parse(ta.value)) } catch { toast(x.t === "map" ? "כל שורה צריכה להיות שם=ערך." : "ה-JSON לא תקין.") } }});
+        ta.addEventListener("input", () => b.hidden = false); ctl = el("div", {class: "area"}, ta, b) }
+      box.className = "row conf" + (wide ? " wide" : ""); box.replaceChildren(el("div", {}, name, x.what && el("small", {text: x.what.replace(/`/g, "")}), x.name && el("small", {class: "key"}, el("bdi", {dir: "ltr", text: x.k}))), on && x.t !== "enum" ? el("button", {class: "sm quiet", text: T("ברירת מחדל"), onclick: () => save(null, true)}) : "", ctl);
+    }; draw(); return box;
+  };
+  const paint = () => {
+    const q = find.value.trim().toLowerCase(), hit = x => !q || [x.k, x.name, x.what].some(t => t?.toLowerCase().includes(q)), used = c.filter(x => at(values, x.k) !== undefined && hit(x)); list.replaceChildren();
+    const group = (name, rows, open) => { if (!rows.length) return; const D = el("details", {open: open || null}, el("summary", {}, T(name) + " ", el("span", {class: "count", text: rows.length}))), fill = () => { if (D.open && !D.dataset.full) { D.dataset.full = 1; D.append(...rows.map(line)) } }; D.addEventListener("toggle", fill); if (open) { D.open = true; fill() } list.append(D) };
+    if (!q) group("מה שכבר הוגדר כאן", used, false);
+    for (const [g, name] of GROUPS) group(name, c.filter(x => x.g === g && hit(x)), !!q || g === "model");
+    if (!list.children.length) list.append(el("p", {class: "n", text: T("לא נמצאה הגדרה כזאת.")}));
+  };
+  find.addEventListener("input", paint); paint();
+}
+/* Plans and payment. Paying, changing a plan and invoices are at the maker; here is what each account has, and the way there. */
+async function billing() {
+  const no = ++setNo, S = $("set"), A = el("div", {}, el("h2", {text: "Claude"}), el("p", {class: "n", text: T("קוראים את החשבונות...")})), O = el("div", {}, el("h2", {text: "ChatGPT, Codex"})), G = el("div", {}, el("h2", {text: "Grok"})), P = el("div", {}, el("h2", {text: T("API, לפי שימוש")}));
+  S.replaceChildren(el("p", {class: "n", text: T("תשלום, שינוי מנוי וחשבוניות נעשים באתר של הספק. Swaipi פותח את הדף ולא רואה פרטי תשלום.")}), A, O, G, P);
+  P.append(...[["anthropic", "Claude API", "https://platform.claude.com/settings/billing"], ["openai", "OpenAI API", "https://platform.openai.com/settings/organization/billing/overview"], ["xai", "xAI API", "https://console.x.ai/"]].map(([p, n, u]) => { const r = row(n, T("בודקים..."), out("חיוב", u)), say = t => { if (here("bill", no)) r.querySelector("small").textContent = t };
+    ask("api", {do: "list"}).then(l => l[p] ? ask("api", {do: "cost", p}).then(x => say(T(`החודש: ${x.usd.toFixed(2)}$`))) : say(T("כדי לראות הוצאה מחברים מפתח ניהול במסך מפתחות API"))).catch(e => say(T(e.message))); return r }));
+  const all = new Map(), gpt = new Map(); let grok = false;
+  await Promise.all(hosts.filter(h => h.up).map(async h => {
+    const [a, c] = await Promise.all([ask("accounts", {}, h.id).catch(() => null), ask("conn", {}, h.id).catch(() => null)]);
+    for (const x of a?.accounts || []) { const e = all.get(x.email) || {...x, on: []}; if (x.active) e.on.push(T(h.label)); all.set(x.email, {...e, plan: e.plan || x.plan, paid: e.paid || x.paid}) }
+    for (const x of c?.codexAccounts || []) gpt.set(x.email || "ChatGPT", 1); grok ||= !!c?.grokIn }));
+  if (!here("bill", no)) return;
+  A.lastChild.remove(); A.append(...[...all.values()].map(x => { const w = [...x.windows || []].sort((a, b) => b.pct - a.pct)[0];
+    return row(el("bdi", {text: x.email}), [x.plan && T("מנוי ") + x.plan, x.org, x.paid === "active" ? T("בתוקף") : x.paid && T("לא בתוקף"), x.on.length ? T("בשימוש: ") + x.on.join(", ") : T("לא בשימוש"), w && T(`נוצל ${Math.round(w.pct)}%`)].filter(Boolean).join(" · ")) }),
+    row(T("המנוי של Claude"), T("הדף נפתח בחשבון שמחובר בדפדפן"), out("חיוב", "https://claude.ai/settings/billing"), out("שימוש", "https://claude.ai/settings/usage")));
+  O.append(...[...gpt.keys()].map(e => row(el("bdi", {text: e}), T("מחובר"))), row(T("המנוי של ChatGPT"), T("הדף נפתח בחשבון שמחובר בדפדפן"), out("חיוב", "https://chatgpt.com/#settings/Billing"), out("שימוש", "https://chatgpt.com/codex/settings/usage")));
+  G.append(row(T("המנוי של Grok"), grok ? T("מחובר") : T("לא מחובר"), out("חיוב", "https://grok.com/#subscribe")));
+}
+/* Keys of organizations that have an API: with an admin key, kept on the server and never shown again */
+async function apiKeys() {
+  const no = ++setNo, S = $("set"), MAKER = [["anthropic", "Claude API", "https://platform.claude.com/settings/admin-keys", "לארגון ב-Claude Console. אין את זה במנויי Pro, ‏Max ו-Team."], ["openai", "OpenAI API", "https://platform.openai.com/settings/organization/admin-keys", "לבעלים של ארגון ב-OpenAI."], ["xai", "xAI API", "https://console.x.ai/", "מפתח מסוג Management key."]];
+  let have; try { have = await ask("api", {do: "list"}) } catch (e) { return toast(e.message) } if (!here("api", no)) return;
+  S.replaceChildren(el("p", {class: "n", text: T("מחברים מפתח ניהול של הארגון, ואז רואים את כל המפתחות ומכבים מפתח שלא צריך. המפתח נשמר רק בשרת שלך ולא מוצג שוב.")}), ...MAKER.map(([p, name, url, who]) => {
+    const D = el("div"), again = () => here("api", no) && draw(), connect = async () => {
+      const i = el("input", {type: "password", autocomplete: "off", dir: "ltr", required: true}); if (!await box(T("מפתח ניהול: ") + name, T(who), T("חיבור"), [{label: T("המפתח"), el: i}], [el("p", {}, out("יצירת מפתח אצל הספק", url))])) return;
+      try { await act("api", {do: "set", p, key: i.value}); have[p] = true; toast("המפתח חובר"); again() } catch {} };
+    const draw = async () => {
+      D.replaceChildren(el("h2", {text: name})); if (!have[p]) return void D.append(row(T("לא מחובר"), T(who), el("button", {class: "sm", text: T("חיבור"), onclick: connect})));
+      const cost = el("small", {text: T("בודקים...")}); D.append(row(T("מפתח ניהול"), null, cost, el("button", {class: "sm", text: T("ניתוק"), onclick: async () => { if (await box(T("לנתק את מפתח הניהול?"), T("הוא נמחק מהשרת שלך. אצל הספק הוא ממשיך להתקיים, ואפשר למחוק אותו שם."), T("ניתוק"))) try { await act("api", {do: "forget", p}); have[p] = false; again() } catch {} }})), el("p", {class: "n", text: T("קוראים את המפתחות...")}));
+      ask("api", {do: "cost", p}).then(x => cost.textContent = T(`החודש: ${x.usd.toFixed(2)}$`), e => cost.textContent = T(e.message));
+      let l; try { l = await ask("api", {do: "keys", p}) } catch (e) { D.lastChild.textContent = T(e.message); return } if (!here("api", no)) return; D.lastChild.remove();
+      D.append(...(l.length ? l : [null]).map(k => !k ? el("p", {class: "n", text: T("אין מפתחות.")}) : row(el("bdi", {text: k.name || k.id}), [k.mask, k.group, k.used ? T("בשימוש לאחרונה ") + ago(k.used * 1000) : ""].filter(Boolean).join(" · "),
+        k.can === "turn" ? sw(k.name || k.id, k.on, async v => { if (!v && !await box(T(`לכבות את ${k.name || k.id}?`), T("כל מה שמשתמש במפתח הזה יפסיק לעבוד, עד שמדליקים אותו שוב."), T("כיבוי"))) return false; await act("api", {do: "turn", p, id: k.id, on: v}) })
+          : el("button", {class: "sm", text: T("מחיקה"), onclick: async () => { if (await box(T(`למחוק את ${k.name || k.id}?`), T("אי אפשר לשחזר. כל מה שמשתמש במפתח הזה יפסיק לעבוד."), T("מחיקה"))) try { await act("api", {do: "delete", p, id: k.id, project: k.project}); again() } catch {} }}))));
+    }; draw(); return D }));
+}
+
 /* ---- settings ---- */
 const row = (title, small, ...rest) => el("div", {class: "row"}, el("div", {}, title, small != null && small !== "" && el("small", {class: small === T("פעיל עכשיו") ? "now" : null, text: small})), ...rest);
 const sw = (label, on, fn) => el("button", {class: "sw", role: "switch", "aria-checked": String(on), "aria-label": label, onclick: async e => { const b = e.currentTarget, v = b.getAttribute("aria-checked") !== "true"; b.disabled = true; try { if (await fn(v) !== false) b.setAttribute("aria-checked", String(v)) } catch {} b.disabled = false }});
@@ -825,7 +884,10 @@ async function settings() {
       row(T("סגירה"), T("השיחה נשמרת ואפשר לפתוח אותה שוב"), el("button", {class: "sm", text: T("סגירת הסשן"), onclick: async () => { if (await box(T(`לסגור את ${nameOf(s)}?`), T("השיחה נשמרת. אפשר לפתוח אותה שוב דרך \"סשן חדש\"."), T("סגירה"))) try { await act("close", {key: s.key}); cur.key = null; B.classList.remove("g"); clear(); toast(T("הסשן נסגר")) } catch {} }}))]) : null;
   const say = (label, k) => row(label, null, sw(label, store.get(k, false) && "Notification" in window && Notification.permission === "granted", async v => {
     if (v && (!("Notification" in window) || await Notification.requestPermission() !== "granted")) { toast(T("הדפדפן לא מרשה התראות מהאתר הזה.")); return false } store.set(k, v) }));
-  S.replaceChildren(mine, ...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
+  const go = (name, what, p, fn) => row(T(name), T(what), el("button", {class: "sm", text: T("פתיחה"), onclick: () => { fn?.(); show(p) }}));
+  const tools = el("div", {}, el("h2", {text: T("Claude, Codex ו-Grok")}), go("חשבונות וחיבורים", "הוספה, מעבר בין חשבונות, ניתוק", "conn"), go("חיובים ומנויים", "איזה מנוי יש בכל חשבון, וקישור לדף התשלום", "bill"), go("מפתחות API", "מפתחות והוצאה החודש, לארגונים שיש להם API", "api"),
+    ...Object.entries(TOOL).map(([k, [n]]) => row(T("ההגדרות של ") + n, null, el("button", {class: "sm", text: T("פתיחה"), onclick: () => { confAt.tool = k; show("conf") }}))));
+  S.replaceChildren(mine, tools, ...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
     soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("שימוש בכל הסשנים"), T("מי השתמש הכי הרבה בשבוע האחרון"), el("button", {class: "sm", text: T("הצגה"), onclick: () => show("use")})), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), ...(matchMedia("(display-mode: standalone)").matches ? [] : [row(T("אפליקציה"), install ? T("Swaipi בחלון משלו, עם סמל במחשב") : T("ב-Chrome או Edge: תפריט הדפדפן ואז התקנה. ב-Safari: שיתוף ואז הוספה למסך הבית או ל-Dock"),
       install && el("button", {class: "sm", text: T("התקנה"), onclick: async () => { install.prompt(); await install.userChoice; install = null; settings() }}))]), row(T("מראה"), null, lookPick()), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
   quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המכשיר הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
@@ -840,10 +902,10 @@ async function drawSoftware(S, no) {
 }
 /* ---- pages that are not one session: settings, connections, agents, chat ---- */
 let page = "set", tick = null;
-const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", use: "שימוש"};
+const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", use: "שימוש", bill: "חיובים ומנויים", api: "מפתחות API", conf: "הגדרות הכלים"};
 function show(p) {
   page = p; clearInterval(tick); setNo++; B.classList.add("g"); enter(); $("set").replaceChildren(); draw(); watch();
-  ({set: settings, conn: connections, agents, use: heaviest})[p]();
+  ({set: settings, conn: connections, agents, use: heaviest, bill: billing, api: apiKeys, conf: toolConf})[p]();
 }
 const here = (p, no) => page === p && no === setNo && B.classList.contains("g");
 $("lim").addEventListener("click", () => usage(host(), session()));
