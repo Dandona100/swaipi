@@ -40,6 +40,8 @@ def answer(m, a):
         return {"same": True} if a.get("sig") else TERM
     if m == "commands":
         return [{"name": n, "what": w} for n, w in (("compact", "מסכם את השיחה כדי לפנות מקום"), ("clear", "שיחה חדשה וריקה באותו סשן. הקודמת נשמרת"), ("context", "מה ממלא את חלון ההקשר"), ("code-review", "מחפש באגים בשינויים"), ("deploy", "Build the site and publish it"))]
+    if m == "folders":
+        return {"folders": ["/home/me/projects/shop", "/home/me/projects/website"], "closed": []}
     if m == "limits":
         now = time.time()
         return {"read": now - 70, "windows": [{"kind": "five", "name": None, "pct": 34, "at": now + 9000}, {"kind": "week", "name": None, "pct": 81, "at": now + 260000},

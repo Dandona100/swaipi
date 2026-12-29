@@ -261,8 +261,8 @@ addEventListener("beforeinstallprompt", e => { e.preventDefault(); install = e }
 addEventListener("appinstalled", () => { install = null; toast("האפליקציה הותקנה") });
 function pick() {
   const h = host(); if (!h) return;
-  const want = openOf[h.id], s = h.sessions.find(s => s.key === want) || h.sessions.find(s => kind(s) === "wait") || h.sessions[0];
-  if (s) open(s.key);
+  const last = h.sessions.find(s => s.key === openOf[h.id]), all = hosts.flatMap(x => x.sessions.map(s => ({x, s}))), at = last ? {x: h, s: last} : all.find(a => kind(a.s) === "wait") || all[0];
+  if (at) { cur.host = at.x.id; open(at.s.key) }
 }
 function open(key) {
   if (key !== cur.key) { drafts.set(cur.host + "/" + cur.key, $("tx").value) }
@@ -290,36 +290,37 @@ function draw() {
   const sig = JSON.stringify([cur, g, projects, shut, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s), s.last, fresh(h, s), s.project, s.parent])])]);
   if (sig !== listSig) {
     listSig = sig;
-    const focus = document.activeElement?.dataset?.key;
-    $("pc").replaceChildren(...hosts.map(h => el("button", {"aria-pressed": String(h.id === cur.host), "data-down": !h.up, text: T(h.label),
-      title: h.up ? null : T("אין חיבור למחשב הזה"), onclick: () => { cur.host = h.id; cur.key = null; store.set("host", h.id); clear(); pick(); draw(); watch() }})));
-    const out = [], cell = (x, s, k) => el("button", {class: "s", "data-key": s.key, "aria-current": String(x.id === cur.host && s.key === cur.key && !g), oncontextmenu: e => { e.preventDefault(); manage(x, s) }, onclick: () => { if (x.id !== cur.host) { cur.host = x.id; cur.key = null } open(s.key); enter() }},
-      el("i", {class: "lamp " + k}), el("div", {}, el("b", {text: nameOf(s)}), el("span", {text: (x !== h ? T(x.label) + " · " : "") + (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)}),
+    const focus = document.activeElement?.dataset?.at;
+    const out = [], cell = (x, s, k) => el("button", {class: "s", "data-key": s.key, "data-at": x.id + "/" + s.key, "aria-current": String(x.id === cur.host && s.key === cur.key && !g), oncontextmenu: e => { e.preventDefault(); manage(x, s) }, onclick: () => { if (x.id !== cur.host) { cur.host = x.id; cur.key = null } open(s.key); enter() }},
+      el("i", {class: "lamp " + k}), el("div", {}, el("div", {class: "nm"}, el("b", {text: nameOf(s)}), hosts.length > 1 && el("small", {class: "pcs", text: T(x.label)})), el("span", {text: (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)}),
         k === "idle" && s.last && fresh(x, s) ? flow(el("span", {class: "last", text: s.last})) : ""));
     /* those that wait come first, from every computer */
-    const wait = [h, ...hosts.filter(x => x !== h)].flatMap(x => (x?.sessions || []).filter(s => kind(s) === "wait").map(s => cell(x, s, "wait")));
+    const wait = hosts.flatMap(x => x.sessions.filter(s => kind(s) === "wait").map(s => cell(x, s, "wait")));
     if (wait.length) out.push(el("h2", {text: T("מחכים לכם")}), ...wait);
-    /* the rest by project; a session under its parent */
-    const all = h?.sessions || [], kids = k => all.filter(s => s.parent === k), order = (a, b) => (kind(a) !== "work") - (kind(b) !== "work") || nameOf(a).localeCompare(nameOf(b));
-    const show = s => kind(s) !== "wait" || kids(s.key).some(show);          // one that waits is already at the top, and stays here only over its own
-    const deep = s => kids(s.key).flatMap(c => [c, ...deep(c)]);
-    const tree = (s, n) => {
-      const mine = kids(s.key).filter(show).sort(order), id = h.id + "/" + s.key, closed = shut.includes(id), under = deep(s), busy = under.filter(c => kind(c) === "work").length;
-      return [el("div", {class: "tr"}, cell(h, s, kind(s)), mine.length ? el("button", {class: "fold", "aria-expanded": String(!closed), "aria-label": T(closed ? "הצגת הסשנים שמתחת" : "הסתרת הסשנים שמתחת"), title: busy && closed ? T(`עובדים: ${busy}`) : null,
-        text: closed ? `${under.length} ▸` : "▾", onclick: () => { shut = closed ? shut.filter(x => x !== id) : [...shut, id]; store.set("shut", shut); draw() }}) : null), ...(closed || !mine.length ? [] : [el("div", {class: "kids"}, mine.flatMap(c => tree(c, n + 1)))])];
+    /* the rest by project, from all the computers together; a session under its parent */
+    const order = (a, b) => (kind(a.s) !== "work") - (kind(b.s) !== "work") || nameOf(a.s).localeCompare(nameOf(b.s));
+    const kids = ({x, s}) => x.sessions.filter(c => c.parent === s.key).map(s => ({x, s}));
+    const show = a => kind(a.s) !== "wait" || kids(a).some(show);          // one that waits is already at the top, and stays here only over its own
+    const deep = a => kids(a).flatMap(c => [c, ...deep(c)]);
+    const tree = a => {
+      const {x, s} = a, mine = kids(a).filter(show).sort(order), id = x.id + "/" + s.key, closed = shut.includes(id), under = deep(a), busy = under.filter(c => kind(c.s) === "work").length;
+      return [el("div", {class: "tr"}, cell(x, s, kind(s)), mine.length ? el("button", {class: "fold", "aria-expanded": String(!closed), "aria-label": T(closed ? "הצגת הסשנים שמתחת" : "הסתרת הסשנים שמתחת"), title: busy && closed ? T(`עובדים: ${busy}`) : null,
+        text: closed ? `${under.length} ▸` : "▾", onclick: () => { shut = closed ? shut.filter(x => x !== id) : [...shut, id]; store.set("shut", shut); draw() }}) : null), ...(closed || !mine.length ? [] : [el("div", {class: "kids"}, mine.flatMap(tree))])];
     };
-    const roots = all.filter(s => show(s) && !(s.parent && all.some(p => p.key === s.parent && show(p)))), at = new Map();
-    for (const s of roots) at.set(s.project, [...(at.get(s.project) || []), s]);
+    const roots = hosts.flatMap(x => x.sessions.map(s => ({x, s})).filter((a, _, all) => show(a) && !(a.s.parent && all.some(p => p.s.key === a.s.parent && show(p))))), at = new Map();
+    for (const a of roots) at.set(a.s.project, [...(at.get(a.s.project) || []), a]);
     const plain = id => { const p = projects.find(p => p.id === id); return !p || p.folder && p.name === (p.folder.split("/").pop() || "~") }, lone = [];
-    for (const [id, r] of [...at]) if (r.length === 1 && plain(id)) { lone.push(r[0]); at.delete(id) }          // a folder with one session needs no heading of its own
-    for (const [id, r] of [...at].sort((a, b) => projectName(a[0]).localeCompare(projectName(b[0])))) out.push(el("h2", {class: "proj"}, el("button", {title: T("ניהול הפרויקט"), onclick: () => editProject(id)}, el("bdi", {text: projectName(id)}))), ...r.sort(order).flatMap(s => tree(s, 0)));
-    if (lone.length) out.push(el("h2", {text: T(at.size ? "סשנים אחרים" : "סשנים")}), ...lone.sort(order).flatMap(s => tree(s, 0)));
-    if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T(Date.now() - since < 15000 ? "מתחברים למחשב..." : "אין כרגע חיבור למחשב הזה")}));
+    for (const [id, r] of [...at]) if ((r.length === 1 || id === "dir:~") && plain(id)) { lone.push(...r); at.delete(id) }          // a folder with one session needs no heading of its own, and a home folder is not a project
+    for (const [id, r] of [...at].sort((a, b) => projectName(a[0]).localeCompare(projectName(b[0])))) out.push(el("h2", {class: "proj"}, el("button", {title: T("ניהול הפרויקט"), onclick: () => editProject(id)}, el("bdi", {text: projectName(id)}))), ...r.sort(order).flatMap(tree));
+    if (lone.length) out.push(el("h2", {text: T(at.size ? "סשנים אחרים" : "סשנים")}), ...lone.sort(order).flatMap(tree));
+    const off = hosts.filter(x => !x.up), soon = Date.now() - since < 15000;
+    if (!out.length) out.push(el("h2", {text: T(off.length < hosts.length ? "אין סשנים פתוחים" : "מתחברים למחשב...")}));
+    if (off.length && !soon) out.push(el("p", {class: "gone", text: T("אין חיבור: ") + off.map(x => T(x.label)).join(", ")}));
     $("list").replaceChildren(...out);
-    if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.key === focus)?.focus();
+    if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.at === focus)?.focus();
   }
   $("ttl").textContent = g ? T(PAGES[page]) : s ? nameOf(s) : cur.key ? T("הסשן לא פעיל כרגע") : "";
-  $("sub").textContent = g ? "" : s ? line(s) : ""; ring(); if (s && h?.up && !g && !other() && !document.hidden) quiet(limits(h, s));
+  $("sub").textContent = g ? "" : s ? (hosts.length > 1 ? T(h.label) + " · " : "") + line(s) : ""; ring(); if (s && h?.up && !g && !other() && !document.hidden) quiet(limits(h, s));
   $("stop").hidden = g || !s || s.status !== "busy";
   const waits = hosts.reduce((n, h) => n + h.sessions.filter(s => kind(s) === "wait").length, 0);
   try { waits ? navigator.setAppBadge?.(waits) : navigator.clearAppBadge?.() } catch {}
@@ -718,15 +719,18 @@ function box(title, text, yes, fields = [], extra = []) {
     d.replaceChildren(f); d.returnValue = ""; d.onclose = () => done(d.returnValue === "yes"); d.showModal();
   });
 }
-$("new").addEventListener("click", async () => {
-  let r; const h = cur.host; try { r = await act("folders", {}) } catch { return }
+$("new").addEventListener("click", () => openNew(cur.host));
+/* A new session, on the computer chosen in the form */
+async function openNew(h) {
+  if (!hosts.find(x => x.id === h)?.up) h = hosts.find(x => x.up)?.id; let r; try { r = await act("folders", {}, h) } catch { return }
+  const pc = el("select", {onchange: e => { const to = e.target.value; $("dlg").close(); openNew(to) }}, hosts.filter(x => x.up).map(x => el("option", {value: x.id, text: T(x.label)}))); pc.value = h;
   const kindSel = el("select", {}, [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok Build"]].map(([v, t]) => el("option", {value: v, text: t})));
   const name = el("input", {type: "text", required: true, pattern: "[A-Za-z0-9][A-Za-z0-9_\\-]{0,40}", dir: "ltr", title: T("אותיות באנגלית, ספרות ומקף")}),
     dir = el("select", {dir: "ltr"}, r.folders.map(f => el("option", {value: f, text: f.replace(/^\/(home|Users)\/[^/]+/, "~")})));
   const old = r.closed.length ? [el("p", {text: T("או פתיחה מחדש של שיחה שנסגרה:")}), ...r.closed.slice(0, 6).map(c => el("div", {class: "row"}, el("div", {}, c.name, el("small", {text: T("נסגרה ") + ago(c.at * 1000)})),
     el("button", {type: "button", class: "sm", text: T("פתיחה"), onclick: async () => { $("dlg").close(); try { await act("reopen", {sid: c.sid}, h); toast(T("השיחה נפתחת. זה לוקח כמה שניות.")) } catch {} }})))] : [];
-  if (await box(T("סשן חדש"), null, T("פתיחה"), [{label: T("עם מי"), el: kindSel}, {label: T("שם באנגלית"), el: name}, {label: T("תיקייה"), el: dir}], old)) try { await act("new", {name: name.value, cwd: dir.value, kind: kindSel.value}, h); toast(T("הסשן נפתח. זה לוקח כמה שניות.")) } catch {}
-});
+  if (await box(T("סשן חדש"), null, T("פתיחה"), [...(hosts.length > 1 ? [{label: T("מחשב"), el: pc}] : []), {label: T("עם מי"), el: kindSel}, {label: T("שם באנגלית"), el: name}, {label: T("תיקייה"), el: dir}], old)) try { await act("new", {name: name.value, cwd: dir.value, kind: kindSel.value}, h); toast(T("הסשן נפתח. זה לוקח כמה שניות.")) } catch {}
+}
 
 /* ---- the owner's account ---- */
 function qrCode(rows) {
