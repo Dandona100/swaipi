@@ -215,6 +215,16 @@ async function heaviest() {
 /* ---- list ---- */
 let hosts = [], projects = [], cur = {host: store.get("host", null), key: null}, count = 80, before = new Map();
 const openOf = store.get("open", {});
+/* how the list is arranged: chosen above it, and kept on this device */
+let sortBy = store.get("sort", "project");
+function dayName(t) {
+  if (!t) return T("פנויים"); const d = new Date(t), n = new Date(); d.setHours(0, 0, 0, 0); n.setHours(0, 0, 0, 0);
+  const ago = Math.round((n - d) / 864e5); return ago <= 0 ? T("היום") : ago === 1 ? T("אתמול") : d.toLocaleDateString(LANG, ago < 7 ? {weekday: "long"} : {day: "numeric", month: "long", ...(d.getFullYear() !== n.getFullYear() && {year: "numeric"})});
+}
+function drawSort() {
+  $("sort").replaceChildren(...[["project", "פרויקטים"], ["day", "ימים"], ["host", "מחשבים"]].filter(([k]) => k !== "host" || hosts.length > 1).map(([k, t]) =>
+    el("button", {"aria-pressed": String(k === sortBy), text: T(t), onclick: () => { sortBy = k; store.set("sort", k); draw(); $("list").scrollTop = 0 }})));
+}
 const NICE = {"permission prompt": T("מבקש אישור לפעולה"), "input needed": T("שאל שאלה")};
 function ago(t) {
   const m = Math.max(0, Math.round((Date.now() - t) / 60000));
@@ -287,9 +297,9 @@ function saw() { if (cur.key && !document.hidden && !B.classList.contains("g")) 
 function draw() {
   saw();
   const g = B.classList.contains("g"), s = session(), h = host();
-  const sig = JSON.stringify([cur, g, projects, shut, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s), s.last, fresh(h, s), s.project, s.parent])])]);
+  const sig = JSON.stringify([sortBy, new Date().toDateString(), cur, g, projects, shut, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s), s.last, fresh(h, s), s.project, s.parent])])]);
   if (sig !== listSig) {
-    listSig = sig;
+    listSig = sig; drawSort();
     const focus = document.activeElement?.dataset?.at;
     const out = [], cell = (x, s, k) => el("button", {class: "s", "data-key": s.key, "data-at": x.id + "/" + s.key, "aria-current": String(x.id === cur.host && s.key === cur.key && !g), oncontextmenu: e => { e.preventDefault(); manage(x, s) }, onclick: () => { if (x.id !== cur.host) { cur.host = x.id; cur.key = null } open(s.key); enter() }},
       el("i", {class: "lamp " + k}), el("div", {}, el("div", {class: "nm"}, el("b", {text: nameOf(s)}), hosts.length > 1 && el("small", {class: "pcs", text: T(x.label)})), el("span", {text: (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)}),
@@ -297,10 +307,12 @@ function draw() {
     /* those that wait come first, from every computer */
     const wait = hosts.flatMap(x => x.sessions.filter(s => kind(s) === "wait").map(s => cell(x, s, "wait")));
     if (wait.length) out.push(el("h2", {text: T("מחכים לכם")}), ...wait);
+    const work = hosts.flatMap(x => x.sessions.filter(s => kind(s) === "work").map(s => ({x, s}))).sort((a, b) => nameOf(a.s).localeCompare(nameOf(b.s)));
+    if (work.length) out.push(el("h2", {text: T("עובדים")}), ...work.map(a => cell(a.x, a.s, "work")));
     /* the rest by project, from all the computers together; a session under its parent */
-    const order = (a, b) => (kind(a.s) !== "work") - (kind(b.s) !== "work") || nameOf(a.s).localeCompare(nameOf(b.s));
+    const order = (a, b) => (b.s.since || 0) - (a.s.since || 0) || nameOf(a.s).localeCompare(nameOf(b.s)), last = r => Math.max(...r.map(a => a.s.since || 0));          // the latest first
     const kids = ({x, s}) => x.sessions.filter(c => c.parent === s.key).map(s => ({x, s}));
-    const show = a => kind(a.s) !== "wait" || kids(a).some(show);          // one that waits is already at the top, and stays here only over its own
+    const show = a => kind(a.s) === "idle" || kids(a).some(show);          // one that waits or works is already at the top, and stays here only over its own
     const deep = a => kids(a).flatMap(c => [c, ...deep(c)]);
     const tree = a => {
       const {x, s} = a, mine = kids(a).filter(show).sort(order), id = x.id + "/" + s.key, closed = shut.includes(id), under = deep(a), busy = under.filter(c => kind(c.s) === "work").length;
@@ -309,10 +321,18 @@ function draw() {
     };
     const roots = hosts.flatMap(x => x.sessions.map(s => ({x, s})).filter((a, _, all) => show(a) && !(a.s.parent && all.some(p => p.s.key === a.s.parent && show(p))))), at = new Map();
     for (const a of roots) at.set(a.s.project, [...(at.get(a.s.project) || []), a]);
-    const plain = id => { const p = projects.find(p => p.id === id); return !p || p.folder && p.name === (p.folder.split("/").pop() || "~") }, lone = [];
-    for (const [id, r] of [...at]) if ((r.length === 1 || id === "dir:~") && plain(id)) { lone.push(...r); at.delete(id) }          // a folder with one session needs no heading of its own, and a home folder is not a project
-    for (const [id, r] of [...at].sort((a, b) => projectName(a[0]).localeCompare(projectName(b[0])))) out.push(el("h2", {class: "proj"}, el("button", {title: T("ניהול הפרויקט"), onclick: () => editProject(id)}, el("bdi", {text: projectName(id)}))), ...r.sort(order).flatMap(tree));
-    if (lone.length) out.push(el("h2", {text: T(at.size ? "סשנים אחרים" : "סשנים")}), ...lone.sort(order).flatMap(tree));
+    if (sortBy === "day") {
+      const days = new Map(), idle = hosts.flatMap(x => x.sessions.filter(s => kind(s) === "idle").map(s => ({x, s}))).sort(order);
+      for (const a of idle) { const d = dayName(a.s.since); days.set(d, [...(days.get(d) || []), a]) }
+      for (const [d, r] of days) out.push(el("h2", {text: d}), ...r.map(a => cell(a.x, a.s, "idle")));
+    } else if (sortBy === "host") {
+      for (const x of hosts) { const r = roots.filter(a => a.x === x).sort(order); if (r.length) out.push(el("h2", {text: T(x.label)}), ...r.flatMap(tree)) }
+    } else {
+      const plain = id => { const p = projects.find(p => p.id === id); return !p || p.folder && p.name === (p.folder.split("/").pop() || "~") }, lone = [];
+      for (const [id, r] of [...at]) if ((r.length === 1 || id === "dir:~") && plain(id)) { lone.push(...r); at.delete(id) }          // a folder with one session needs no heading of its own, and a home folder is not a project
+      for (const [id, r] of [...at].sort((a, b) => last(b[1]) - last(a[1]))) out.push(el("h2", {class: "proj"}, el("button", {title: T("ניהול הפרויקט"), onclick: () => editProject(id)}, el("bdi", {text: projectName(id)}))), ...r.sort(order).flatMap(tree));
+      if (lone.length) out.push(el("h2", {text: T(at.size ? "סשנים אחרים" : "סשנים")}), ...lone.sort(order).flatMap(tree));
+    }
     const off = hosts.filter(x => !x.up), soon = Date.now() - since < 15000;
     if (!out.length) out.push(el("h2", {text: T(off.length < hosts.length ? "אין סשנים פתוחים" : "מתחברים למחשב...")}));
     if (off.length && !soon) out.push(el("p", {class: "gone", text: T("אין חיבור: ") + off.map(x => T(x.label)).join(", ")}));
