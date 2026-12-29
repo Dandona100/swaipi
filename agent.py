@@ -10,6 +10,7 @@ a restart or an account switch does not move the caller to another session.
 stdlib only, Python 3.9+ (the Mac's system Python).
 """
 import base64
+import datetime
 import glob
 import hashlib
 import importlib.util
@@ -1015,6 +1016,109 @@ def m_agents(a):
                         "on": on, "model": label_of(model[-1].decode()) if model else None, "start": first.get("timestamp"),
                         "last": int(last), "doing": tools[-1].decode() if tools and on else None})
     return sorted(out, key=lambda x: (not x["on"], -x["last"]))[:80]
+
+
+# ---- tokens that a session used -------------------------------------------------------------------------
+# From the "usage" that Claude Code writes beside every reply, in the conversation and in those of its subagents. One
+# reply is written over several lines with the same message id, so each id is counted once, by its last line.
+
+USED = {}          # file -> [how far it was read, {message id: (day, model, new input, output, read from cache, written to cache)}]
+USED_LOCK = threading.Lock()
+
+
+def used_in(path):
+    """Reads only what was added since the last time."""
+    size = os.path.getsize(path)
+    u = USED.get(path)
+    if not u or size < u[0]:
+        u = USED[path] = [0, {}]
+    if size == u[0]:
+        return u[1]
+    with open(path, "rb") as f:
+        f.seek(u[0])
+        for line in f:
+            if not line.endswith(b"\n"):
+                break
+            u[0] += len(line)
+            if b'"usage"' not in line or b'"assistant"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+                m = d["message"]
+                g, model = m["usage"], str(m.get("model"))
+                if d.get("type") != "assistant" or not model.startswith("claude-"):
+                    continue
+                day = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+                u[1][m.get("id") or d.get("requestId") or d["uuid"]] = (day, model, *(int(g.get(k) or 0) for k in (
+                    "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return u[1]
+
+
+def used_by(sid):
+    """(all replies of the conversation and its subagents, how many tokens of them the subagents used) or None."""
+    p = coord.transcript(sid) if sid else None
+    if not p:
+        return None
+    main, subs = {}, {}
+
+    def work():
+        if not MAC:          # a long first reading gives way to everything else on this computer; the thread ends with it
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
+            except OSError:
+                pass
+        with USED_LOCK:
+            for f in [p, *glob.glob(os.path.join(p[:-len(".jsonl")], "**/*.jsonl"), recursive=True)]:
+                try:
+                    (main if f == p else subs).update(used_in(f))
+                except OSError:
+                    continue
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join()
+    subs = {k: v for k, v in subs.items() if k not in main}
+    return {**main, **subs}, sum(sum(v[2:]) for v in subs.values())
+
+
+def add_up(rows):
+    r = {"in": 0, "out": 0, "read": 0, "write": 0, "n": 0}
+    for v in rows:
+        for k, x in zip(("in", "out", "read", "write"), v[2:]):
+            r[k] += x
+        r["n"] += 1
+    r["all"] = r["in"] + r["out"] + r["read"] + r["write"]
+    return r
+
+
+def m_usage(a):
+    s = find(a["key"])
+    if s.get("kind", "claude") != "claude":
+        raise Refused("הפעולה לא נתמכת בסשן הזה.")
+    got = used_by(s["sid"])
+    if not got or not got[0]:
+        raise Refused("אין עדיין נתוני שימוש לסשן הזה.")
+    rows, by_model, by_day = list(got[0].values()), {}, {}
+    for v in rows:
+        by_model.setdefault(label_of(v[1]) or v[1], []).append(v)
+        by_day.setdefault(v[0], []).append(v)
+    return {"since": min(by_day), "total": add_up(rows), "agents": got[1],
+            "models": sorted(({"model": k, **add_up(v)} for k, v in by_model.items()), key=lambda x: -x["all"]),
+            "days": [{"day": k, **add_up(v), "models": sorted(({"model": m, **add_up(r)} for m, r in
+                      ((m, [x for x in v if (label_of(x[1]) or x[1]) == m]) for m in {label_of(x[1]) or x[1] for x in v})), key=lambda x: -x["all"])}
+                     for k, v in sorted(by_day.items(), reverse=True)][:90]}
+
+
+def m_usage_all(a):
+    """The open sessions of this computer, those that used most in the last seven days first."""
+    week = (datetime.date.today() - datetime.timedelta(days=6)).isoformat()
+    out = []
+    for s in coord.sessions():
+        got = used_by(s["sid"])
+        if got and got[0]:
+            out.append({"key": s["key"], "week": add_up(v for v in got[0].values() if v[0] >= week), "total": add_up(got[0].values())})
+    return {"from": week, "sessions": sorted(out, key=lambda x: (-x["week"]["all"], -x["total"]["all"]))}
 
 
 # ---- connections: install, sign in, sign out ----------------------------------------------------------

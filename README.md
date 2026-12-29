@@ -8,12 +8,14 @@ A private site and iPhone app for the Claude Code, Codex and Grok Build sessions
 
 ![A session waiting for approval](docs/chat.png)
 
-- **All sessions in one list.** Those that wait for you come first.
+- **All sessions in one list.** Those that wait for you come first, the rest by project, and one session can hold others under it.
 - **Split a task.** One model plans, another looks for risks, and you get one answer and a list of what they disagreed on.
 - **Code Review.** Codex checks what Claude wrote, and one click sends the findings back to be fixed.
 - **Running agents.** Which model, on which computer, for how long.
 - **Chat** through a subscription or an API key, switching models mid-conversation.
-- **On the iPhone:** Siri, a widget, dictation, and approving from the notification.
+- **Your Claude app chats:** import the data export file, search it, and go on from any chat.
+- **Usage** of each session: tokens by model and by day.
+- **On the iPhone:** Siri, a widget, dictation that detects the language, and approving from the notification.
 
 | | |
 |---|---|

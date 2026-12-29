@@ -108,7 +108,7 @@ function connect() {
   sock.onmessage = e => {
     const d = JSON.parse(e.data);
     if (d.t === "res") { const w = waiting.get(d.n); waiting.delete(d.n); if (w) d.ok ? w[0](d.r) : w[1](new Error(d.err)) }
-    else if (d.t === "hosts") onHosts(d.hosts);
+    else if (d.t === "hosts") { projects = d.projects || []; onHosts(d.hosts) }
     else if (d.v !== viewNo) return;
     else if (d.t === "chat") onChat(d.d);
     else if (d.t === "screen") onScreen(d.d);
@@ -140,8 +140,57 @@ function followPrefs(p) {
 }
 function choose(k, v) { store.set(k, v); return ask("prefs", {set: {[k]: v}}) }
 
+/* ---- projects, parents and usage of a session ---- */
+let shut = store.get("shut", []);
+const projectName = id => projects.find(p => p.id === id)?.name || (id || "").replace(/^dir:/, "").split("/").pop() || "~";
+/* A choice of project; the last line makes a new one. empty: what "none" means here. */
+function projectPick(now, empty) {
+  const s = el("select", {class: "lang", "aria-label": T("פרויקט")}, el("option", {value: "", text: empty}), projects.map(p => el("option", {value: p.id, text: p.name + (p.folder && p.folder.split("/").pop() !== p.name ? ` (${p.folder})` : "")})), el("option", {value: "+", text: T("פרויקט חדש...")}));
+  s.value = projects.some(p => p.id === now) ? now : ""; return s;
+}
+async function chosen(sel) {
+  if (sel.value !== "+") return sel.value || null;
+  const i = el("input", {type: "text", maxlength: 60, required: true}); if (!await box(T("פרויקט חדש"), null, T("יצירה"), [{label: T("שם"), el: i}])) return undefined;
+  try { return (await act("proj_new", {name: i.value})).id } catch { return undefined }
+}
+async function editProject(id) {
+  const p = projects.find(p => p.id === id); if (!p) return; const i = el("input", {type: "text", maxlength: 60, value: p.name});
+  const del = p.folder ? null : el("button", {type: "button", class: "sm", text: T("מחיקת הפרויקט"), onclick: async () => { $("dlg").close(); if (await box(T(`למחוק את ${p.name}?`), T("הסשנים והשיחות לא נמחקים. הסשנים חוזרים לתיקייה שלהם."), T("מחיקה"))) try { await act("proj_del", {id}) } catch {} }});
+  if (await box(T("ניהול הפרויקט"), p.folder ? T("הפרויקט הזה הוא התיקייה ") + p.folder + ". " + T("אם משאירים ריק, חוזר השם המקורי.") : null, T("שמירה"), [{label: T("שם"), el: i}], [del])) try { await act("proj_name", {id, name: i.value}) } catch {}
+}
+async function manage(h, s) {
+  const under = k => h.sessions.filter(x => x.parent === k).flatMap(x => [x.key, ...under(x.key)]), no = new Set([s.key, ...under(s.key)]);
+  const pick = projectPick(s.project?.startsWith("dir:") && s.project === "dir:" + s.cwd ? "" : s.project, T("לפי התיקייה: ") + (s.cwd || "~").split("/").pop());
+  const up = el("select", {class: "lang"}, el("option", {value: "", text: T("אין")}), h.sessions.filter(x => !no.has(x.key)).map(x => el("option", {value: x.key, text: nameOf(x)}))); up.value = s.parent || "";
+  const was = [pick.value, up.value];
+  const ok = await box(nameOf(s), T("הסידור משפיע רק על הרשימה. הסשנים עצמם לא משתנים."), T("שמירה"), [{label: T("פרויקט"), el: pick}, {label: T("מתחת לסשן"), el: up}],
+    (s.kind || "claude") === "claude" ? [el("button", {type: "button", class: "sm", text: T("שימוש"), onclick: () => { $("dlg").close(); usage(h, s) }})] : []);
+  if (!ok) return;
+  try {
+    if (up.value !== was[1]) await act("parent_set", {key: s.key, parent: up.value || null}, h.id);
+    if (pick.value !== was[0]) { const id = await chosen(pick); if (id !== undefined) await act("proj_put", {key: s.key, id}, h.id) }
+  } catch {}
+}
+const big = n => new Intl.NumberFormat(LANG, {notation: "compact", maximumFractionDigits: 1}).format(n);
+const USED = [["out", "פלט"], ["in", "קלט חדש"], ["write", "נכתב למטמון"], ["read", "נקרא מהמטמון"], ["all", "סך הכול"]];
+const WHAT_USED = "טוקנים שנרשמו בקובצי השיחה, כולל סוכני המשנה. זו לא עלות ולא אחוז מהמכסה של המנוי.";
+const usedTable = (first, rows) => el("div", {class: "tb"}, el("table", {class: "used"}, el("tr", {}, el("th", {text: T(first)}), USED.map(([, t]) => el("th", {text: T(t)}))), rows.map(([n, r]) => el("tr", {}, el("td", {}, n), USED.map(([k]) => el("td", {title: r[k].toLocaleString(LANG), text: big(r[k])}))))));
+const dayOf = d => new Date(d + "T12:00").toLocaleDateString(LANG, {day: "numeric", month: "numeric", year: "2-digit"});
+async function usage(h, s) {
+  toast("סופרים..."); let r; try { r = await act("usage", {key: s.key}, h.id) } catch { return } $("toast").hidden = true;
+  await box(T("שימוש: ") + nameOf(s), T(WHAT_USED), null, [], [el("p", {text: T(`מאז ${dayOf(r.since)}: `) + big(r.total.all) + " · " + T(`תשובות: ${r.total.n}`) + (r.agents ? " · " + T(`מתוכם בסוכני משנה: ${big(r.agents)}`) : "")}),
+    usedTable("מודל", r.models.map(m => [el("bdi", {text: m.model}), m])), usedTable("יום", r.days.map(d => [el("bdi", {text: dayOf(d.day), title: d.models.map(m => `${m.model}: ${big(m.all)}`).join("\n")}), d]))]);
+}
+async function heaviest() {
+  const no = ++setNo, S = $("set"), D = el("div", {}, el("h2", {text: T("הסשנים הפתוחים, מהכבד לקל")}), el("p", {class: "n", text: T("לפי שבעת הימים האחרונים. ") + T(WHAT_USED)}), el("p", {class: "n", text: T("סופרים...")})); S.replaceChildren(D);
+  const got = await Promise.all(hosts.filter(h => h.up).map(h => ask("usage_all", {}, h.id).then(r => r.sessions.map(x => ({...x, h})), () => []))); if (!here("use", no)) return;
+  const all = got.flat().sort((a, b) => b.week.all - a.week.all || b.total.all - a.total.all); D.lastChild.remove();
+  D.append(...all.map(x => { const s = x.h.sessions.find(s => s.key === x.key); return row(s ? nameOf(s) : x.key, `${T(x.h.label)} · ${T(`שבוע: ${big(x.week.all)}, מתוכם פלט ${big(x.week.out)}`)} · ${T(`סך הכול: ${big(x.total.all)}`)}`, s && el("button", {class: "sm", text: T("פירוט"), onclick: () => usage(x.h, s)})) }));
+  if (!all.length) D.append(el("p", {class: "n", text: T("אין עדיין נתוני שימוש.")}));
+}
+
 /* ---- list ---- */
-let hosts = [], cur = {host: store.get("host", null), key: null}, count = 80, before = new Map();
+let hosts = [], projects = [], cur = {host: store.get("host", null), key: null}, count = 80, before = new Map();
 const openOf = store.get("open", {});
 const NICE = {"permission prompt": T("מבקש אישור לפעולה"), "input needed": T("שאל שאלה")};
 function ago(t) {
@@ -215,22 +264,33 @@ function saw() { if (cur.key && !document.hidden && !B.classList.contains("g")) 
 function draw() {
   saw();
   const g = B.classList.contains("g"), s = session(), h = host();
-  const sig = JSON.stringify([cur, g, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s), s.last, fresh(h, s)])])]);
+  const sig = JSON.stringify([cur, g, projects, shut, hosts.map(h => [h.id, h.up, h.sessions.map(s => [s.key, nameOf(s), kind(s), line(s), s.last, fresh(h, s), s.project, s.parent])])]);
   if (sig !== listSig) {
     listSig = sig;
     const focus = document.activeElement?.dataset?.key;
     $("pc").replaceChildren(...hosts.map(h => el("button", {"aria-pressed": String(h.id === cur.host), "data-down": !h.up, text: T(h.label),
       title: h.up ? null : T("אין חיבור למחשב הזה"), onclick: () => { cur.host = h.id; cur.key = null; store.set("host", h.id); clear(); pick(); draw(); watch() }})));
-    const out = [], cell = (x, s, k) => el("button", {class: "s", "data-key": s.key, "aria-current": String(x.id === cur.host && s.key === cur.key && !g), onclick: () => { if (x.id !== cur.host) { cur.host = x.id; cur.key = null } open(s.key); enter() }},
+    const out = [], cell = (x, s, k) => el("button", {class: "s", "data-key": s.key, "aria-current": String(x.id === cur.host && s.key === cur.key && !g), oncontextmenu: e => { e.preventDefault(); manage(x, s) }, onclick: () => { if (x.id !== cur.host) { cur.host = x.id; cur.key = null } open(s.key); enter() }},
       el("i", {class: "lamp " + k}), el("div", {}, el("b", {text: nameOf(s)}), el("span", {text: (x !== h ? T(x.label) + " · " : "") + (s.kind && s.kind !== "claude" ? (s.kind === "codex" ? "Codex" : "Grok") + " · " : "") + line(s)}),
         k === "idle" && s.last && fresh(x, s) ? flow(el("span", {class: "last", text: s.last})) : ""));
     /* those that wait come first, from every computer */
     const wait = [h, ...hosts.filter(x => x !== h)].flatMap(x => (x?.sessions || []).filter(s => kind(s) === "wait").map(s => cell(x, s, "wait")));
     if (wait.length) out.push(el("h2", {text: T("מחכים לכם")}), ...wait);
-    for (const [k, t] of [["work", T("עובדים")], ["idle", T("פנויים")]]) {
-      const r = (h?.sessions || []).filter(s => kind(s) === k);
-      if (r.length) out.push(el("h2", {text: t}), ...r.map(s => cell(h, s, k)));
-    }
+    /* the rest by project; a session under its parent */
+    const all = h?.sessions || [], kids = k => all.filter(s => s.parent === k), order = (a, b) => (kind(a) !== "work") - (kind(b) !== "work") || nameOf(a).localeCompare(nameOf(b));
+    const show = s => kind(s) !== "wait" || kids(s.key).some(show);          // one that waits is already at the top, and stays here only over its own
+    const deep = s => kids(s.key).flatMap(c => [c, ...deep(c)]);
+    const tree = (s, n) => {
+      const mine = kids(s.key).filter(show).sort(order), id = h.id + "/" + s.key, closed = shut.includes(id), under = deep(s), busy = under.filter(c => kind(c) === "work").length;
+      return [el("div", {class: "tr"}, cell(h, s, kind(s)), mine.length ? el("button", {class: "fold", "aria-expanded": String(!closed), "aria-label": T(closed ? "הצגת הסשנים שמתחת" : "הסתרת הסשנים שמתחת"), title: busy && closed ? T(`עובדים: ${busy}`) : null,
+        text: closed ? `${under.length} ▸` : "▾", onclick: () => { shut = closed ? shut.filter(x => x !== id) : [...shut, id]; store.set("shut", shut); draw() }}) : null), ...(closed || !mine.length ? [] : [el("div", {class: "kids"}, mine.flatMap(c => tree(c, n + 1)))])];
+    };
+    const roots = all.filter(s => show(s) && !(s.parent && all.some(p => p.key === s.parent && show(p)))), at = new Map();
+    for (const s of roots) at.set(s.project, [...(at.get(s.project) || []), s]);
+    const plain = id => { const p = projects.find(p => p.id === id); return !p || p.folder && p.name === (p.folder.split("/").pop() || "~") }, lone = [];
+    for (const [id, r] of [...at]) if (r.length === 1 && plain(id)) { lone.push(r[0]); at.delete(id) }          // a folder with one session needs no heading of its own
+    for (const [id, r] of [...at].sort((a, b) => projectName(a[0]).localeCompare(projectName(b[0])))) out.push(el("h2", {class: "proj"}, el("button", {title: T("ניהול הפרויקט"), onclick: () => editProject(id)}, el("bdi", {text: projectName(id)}))), ...r.sort(order).flatMap(s => tree(s, 0)));
+    if (lone.length) out.push(el("h2", {text: T(at.size ? "סשנים אחרים" : "סשנים")}), ...lone.sort(order).flatMap(s => tree(s, 0)));
     if (!out.length) out.push(el("h2", {text: h?.up ? T("אין סשנים פתוחים") : T(Date.now() - since < 15000 ? "מתחברים למחשב..." : "אין כרגע חיבור למחשב הזה")}));
     $("list").replaceChildren(...out);
     if (focus) [...$("list").querySelectorAll(".s")].find(b => b.dataset.key === focus)?.focus();
@@ -671,13 +731,15 @@ async function settings() {
   const own = s ? el("div", {}, el("h2", {text: T("הסשן הזה: ") + nameOf(s)}),
     row(T("שם"), T("השם מוצג רק באתר הזה"), el("button", {class: "sm", text: T("שינוי שם"), onclick: async () => {
       const i = el("input", {type: "text", maxlength: 40, value: nameOf(s)}); if (await box(T("שינוי שם"), T("אם משאירים ריק, חוזר השם המקורי."), T("שמירה"), [{label: T("שם"), el: i}])) try { await act("label", {key: s.key, label: i.value}); setTimeout(settings, 100) } catch {} }})),
+    row(T("פרויקט וסשן אב"), projectName(s.project) + (s.parent ? " · " + T("מתחת ל-") + nameOf(h.sessions.find(x => x.key === s.parent) || {name: s.parent}) : ""), el("button", {class: "sm", text: T("שינוי"), onclick: () => manage(h, s)})),
+    other() ? "" : row(T("שימוש"), T("טוקנים לפי מודל ולפי יום"), el("button", {class: "sm", text: T("הצגה"), onclick: () => usage(h, s)})),
     s.protected ? row(T("סגירה והפעלה מחדש"), T("הסשן הזה מוגן, ולא סוגרים אותו מכאן")) : [
       row(T("הפעלה מחדש"), T("השיחה ממשיכה מאותה נקודה"), el("button", {class: "sm", text: T("הפעלה מחדש"), onclick: async () => { if (await box(T(`להפעיל מחדש את ${nameOf(s)}?`), T("השיחה ממשיכה מאותה נקודה. משימות רקע של הסשן ייעצרו."), T("הפעלה מחדש"))) try { await act("restart", {key: s.key}); toast(T("הסשן מופעל מחדש. זה לוקח כמה שניות.")) } catch {} }})),
       row(T("סגירה"), T("השיחה נשמרת ואפשר לפתוח אותה שוב"), el("button", {class: "sm", text: T("סגירת הסשן"), onclick: async () => { if (await box(T(`לסגור את ${nameOf(s)}?`), T("השיחה נשמרת. אפשר לפתוח אותה שוב דרך \"סשן חדש\"."), T("סגירה"))) try { await act("close", {key: s.key}); cur.key = null; B.classList.remove("g"); clear(); toast(T("הסשן נסגר")) } catch {} }}))]) : null;
   const say = (label, k) => row(label, null, sw(label, store.get(k, false) && "Notification" in window && Notification.permission === "granted", async v => {
     if (v && (!("Notification" in window) || await Notification.requestPermission() !== "granted")) { toast(T("הדפדפן לא מרשה התראות מהאתר הזה.")); return false } store.set(k, v) }));
   S.replaceChildren(mine, ...(own ? [own] : []), comp, el("div", {}, el("h2", {text: T("התראות במחשב")}), el("p", {class: "n", text: T("ההתראות מגיעות כשהאתר פתוח בדפדפן.")}), say(T("כשסשן מחכה לתשובה"), "nWait"), say(T("כשסשן מסיים"), "nDone")),
-    soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), ...(matchMedia("(display-mode: standalone)").matches ? [] : [row(T("אפליקציה"), install ? T("Swaipi בחלון משלו, עם סמל במחשב") : T("ב-Chrome או Edge: תפריט הדפדפן ואז התקנה. ב-Safari: שיתוף ואז הוספה למסך הבית או ל-Dock"),
+    soft, el("div", {}, el("h2", {text: T("כללי")}), row(T("שימוש בכל הסשנים"), T("מי השתמש הכי הרבה בשבוע האחרון"), el("button", {class: "sm", text: T("הצגה"), onclick: () => show("use")})), row(T("להריץ פיצול בלי לשאול"), T("החלוקה מתחילה מיד, בלי לחכות לאישור"), sw(T("להריץ פיצול בלי לשאול"), store.get("autoSplit", false), v => choose("autoSplit", v))), ...(matchMedia("(display-mode: standalone)").matches ? [] : [row(T("אפליקציה"), install ? T("Swaipi בחלון משלו, עם סמל במחשב") : T("ב-Chrome או Edge: תפריט הדפדפן ואז התקנה. ב-Safari: שיתוף ואז הוספה למסך הבית או ל-Dock"),
       install && el("button", {class: "sm", text: T("התקנה"), onclick: async () => { install.prompt(); await install.userChoice; install = null; settings() }}))]), row(T("מראה"), null, lookPick()), row(T("שפה"), null, langPick()), row(T("יציאה מהאתר"), T("בכניסה הבאה צריך להזדהות שוב"), el("button", {class: "sm", text: T("יציאה"), onclick: async () => { await api("/api/logout", {}).catch(() => {}); location.reload() }}))));
   quiet(ask("computers", {}).then(r => { if (no !== setNo) return; comp.append(...r.map(c => row(c.name, c.this ? T("המחשב הזה") : c.seen ? T("נכנס לאחרונה ") + ago(c.seen * 1000) : T("עוד לא נרשם"),
     c.seen && !c.this && el("button", {class: "sm", text: T("הסרת גישה"), onclick: async () => { if (await box(T(`להסיר את הגישה של ${c.name}?`), T("כדי לחזור הוא יצטרך להיכנס שוב."), T("הסרה"))) try { await act("forget", {id: c.id}); settings() } catch {} }})))) }));
@@ -691,10 +753,10 @@ async function drawSoftware(S, no) {
 }
 /* ---- pages that are not one session: settings, connections, agents, chat ---- */
 let page = "set", tick = null;
-const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", talk: "צ'אט"};
+const PAGES = {set: "הגדרות", conn: "חיבורים", agents: "סוכנים שרצים", talk: "צ'אט", use: "שימוש"};
 function show(p) {
   page = p; clearInterval(tick); setNo++; B.classList.add("g"); enter(); $("set").replaceChildren(); draw(); watch();
-  ({set: settings, conn: connections, agents, talk})[p]();
+  ({set: settings, conn: connections, agents, talk, use: heaviest})[p]();
 }
 const here = (p, no) => page === p && no === setNo && B.classList.contains("g");
 for (const [id, p] of [["gear", "set"], ["goConn", "conn"], ["goAgents", "agents"], ["goTalk", "talk"]]) $(id).addEventListener("click", () => show(p));
@@ -766,16 +828,32 @@ async function talk() {
   const nice = m => { const x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(m); return x ? `${x[1][0].toUpperCase()}${x[1].slice(1)} ${x[2]}${x[3] ? "." + x[3] : ""}` : m };
   const eng = [...L.subs.claude.map(m => ["claude|" + m, `${nice(m)} · ${T("מנוי")}`]), ["codex|", `Codex · ${T("מנוי")}`], ...Object.entries(L.keys).flatMap(([p, k]) => (k?.models || []).map(m => [p + "|" + m, `${nice(m)} · API`]))];
   const pick = el("select", {class: "chip", "aria-label": T("מודל")}, eng.map(([v, t]) => el("option", {value: v, text: t}))), saved = store.get("talkWith", eng[0][0]); pick.value = eng.some(e => e[0] === saved) ? saved : eng[0][0]; pick.addEventListener("change", () => quiet(choose("talkWith", pick.value)));
-  const msgs = el("div", {class: "col"}), tx = el("textarea", {"aria-label": T("הודעה"), placeholder: T("כתבו הודעה")}), go = el("button", {class: "go", text: T("שליחה")}), list = el("select", {class: "lang", "aria-label": T("שיחות קודמות")});
-  const fillList = () => { list.replaceChildren(el("option", {value: "", text: T("שיחה חדשה")}), ...L.chats.map(c => el("option", {value: c.id, text: c.title}))); list.value = talkId || "" };
+  const msgs = el("div", {class: "col"}), tx = el("textarea", {"aria-label": T("הודעה"), placeholder: T("כתבו הודעה")}), go = el("button", {class: "go", text: T("שליחה")});
+  const find = el("input", {type: "search", placeholder: T("חיפוש בשיחות"), "aria-label": T("חיפוש בשיחות")}), rows = el("div", {class: "chats"}), old = el("div", {class: "past", hidden: true}, find, rows), name = el("b", {class: "talkName", dir: "auto"});
+  const fillList = (got = L.chats) => {
+    const by = new Map(); for (const c of got.slice(0, 400)) by.set(c.project, [...(by.get(c.project) || []), c]);
+    const cell = c => el("button", {class: "s", "aria-current": String(c.id === talkId), onclick: () => { talkId = c.id; old.hidden = true; fillList(); load() }}, el("i"), el("div", {}, el("b", {dir: "auto", text: c.title}), el("span", {text: ago(c.at * 1000) + (c.from === "claude" ? " · " + T("מאפליקציית Claude") : "")})));
+    rows.replaceChildren(...[...by].sort((a, b) => !a[0] - !b[0] || projectName(a[0]).localeCompare(projectName(b[0]))).flatMap(([p, r]) => [el("h2", {}, el("bdi", {text: p ? projectName(p) : T("בלי פרויקט")})), ...r.map(cell)]), got.length > 400 ? el("p", {class: "n", text: T("מוצגות 400 השיחות האחרונות. את השאר מוצאים בחיפוש.")}) : got.length ? "" : el("p", {class: "n", text: T("לא נמצאו שיחות.")}));
+    const c = L.chats.find(c => c.id === talkId); name.textContent = c ? c.title : T("שיחה חדשה"); move.hidden = gone.hidden = !talkId;
+  };
+  let later; find.addEventListener("input", () => { clearTimeout(later); later = setTimeout(async () => { const q = find.value.trim(); if (!q) return fillList(); const r = await ask("chat_list", {q}).catch(() => null); if (r && find.value.trim() === q && here("talk", no)) fillList(r.chats) }, 300) });
+  const btn = (t, fn) => el("button", {class: "sm", text: T(t), onclick: fn});
+  const move = btn("פרויקט", async () => { const c = L.chats.find(c => c.id === talkId); if (!c) return; const p = projectPick(c.project, T("בלי פרויקט")); if (!await box(T("פרויקט"), c.title, T("שמירה"), [{label: T("פרויקט"), el: p}])) return; const id = await chosen(p); if (id === undefined) return; try { await act("proj_put", {chat: c.id, id}); L = await ask("chat_list", {}); fillList() } catch {} });
+  const gone = btn("מחיקה", async () => { if (!talkId || !await box(T("למחוק את השיחה?"), T("אי אפשר לשחזר אותה."), T("מחיקה"))) return; try { await act("chat_del", {id: talkId}); talkId = null; talk() } catch {} });
+  const bring = btn("ייבוא מ-Claude", async () => {
+    const f = el("input", {type: "file", accept: ".zip,.json", required: true}); if (!await box(T("ייבוא שיחות מאפליקציית Claude"), T("ב-Claude: הגדרות, פרטיות, ייצוא נתונים. מגיע אימייל עם קישור להורדת קובץ, ואותו בוחרים כאן. אפשר לייבא שוב בכל זמן, בלי כפילויות."), T("ייבוא"), [{label: T("הקובץ שהורדת"), el: f}]) || !f.files[0]) return;
+    bring.disabled = true; bring.textContent = T("מייבאים...");
+    try { const r = await fetch("/api/import", {method: "POST", body: f.files[0]}), d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.err || T("הפעולה נכשלה.")); toast(T(`נוספו ${d.new} שיחות, עודכנו ${d.more}.`)); if (here("talk", no)) { L = await ask("chat_list", {}); old.hidden = false; fillList() } } catch (x) { toast(x.message) }
+    bring.disabled = false; bring.textContent = T("ייבוא מ-Claude");
+  });
   const shown = f => f.type.startsWith("image/") ? Object.assign(new Image(), {src: "/chatfile/" + f.id, alt: f.name, className: "pic"}) : el("div", {class: "file"}, el("span", {class: "ext", text: f.name.split(".").pop().slice(0, 4)}), el("bdi", {text: f.name}));
   const up = talkTray = tray((name, data) => act("chat_upload", {name, data}));
   const paint = c => { msgs.replaceChildren(...(c?.msgs || []).map(m => m.role === "user" ? flow(el("div", {class: "me"}, m.content, m.files ? el("div", {class: "pics"}, m.files.map(shown)) : null)) : el("div", {class: "it"}, rich(m.content), el("small", {class: "by", text: m.by === "codex" ? "Codex" : nice(m.by)}))), c?.busy ? el("div", {class: "note", text: T("חושב...")}) : c?.err ? el("div", {class: "note", text: T(c.err)}) : ""); go.disabled = !!c?.busy; const p = S.parentElement; p.scrollTop = p.scrollHeight };
   const load = async () => { const id = talkId; let c = id && await ask("chat_open", {id}).catch(() => null); if (!here("talk", no) || id !== talkId) return; paint(c); while (c?.busy) { await new Promise(r => setTimeout(r, 1200)); if (!here("talk", no) || id !== talkId) return; const n = await ask("chat_open", {id}).catch(() => null); if (n && !n.busy) paint(n); c = n || c } };
   const send = async () => { const t = tx.value.trim(); if (!t && !up.all.length || go.disabled) return; if (!up.ready()) return toast("הקבצים עוד עולים. רגע אחד."); go.disabled = true; const sent = up.take(); const [who, model] = pick.value.split("|"); try { const r = await act("chat_send", {id: talkId, text: t, who, model, files: sent.map(f => f.path)}); tx.value = ""; if (r.id !== talkId) { talkId = r.id; L = await ask("chat_list", {}); fillList() } load() } catch { go.disabled = false; up.put(sent) } };
   tx.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } }); go.addEventListener("click", send);
-  list.addEventListener("change", () => { talkId = list.value || null; load() }); fillList();
-  S.replaceChildren(el("div", {class: "talkTop"}, list, el("button", {class: "sm", text: T("מחיקה"), onclick: async () => { if (!talkId || !await box(T("למחוק את השיחה?"), T("אי אפשר לשחזר אותה."), T("מחיקה"))) return; try { await act("chat_del", {id: talkId}); talkId = null; talk() } catch {} }})), msgs,
+  fillList();
+  S.replaceChildren(el("div", {}, el("div", {class: "talkTop"}, name, btn("שיחות קודמות", () => { old.hidden = !old.hidden; if (!old.hidden) find.focus() }), btn("שיחה חדשה", () => { talkId = null; old.hidden = true; fillList(); load(); tx.focus() }), move, gone, bring), old), msgs,
     el("div", {class: "box stick"}, up.E, tx, el("div", {class: "bar"}, el("button", {type: "button", class: "chip", text: T("צירוף קובץ"), onclick: () => picker(up.add)}), pick, go)));
   load(); tx.focus();
 }

@@ -18,16 +18,22 @@ session name.
 """
 import asyncio
 import base64
+import codecs
+import datetime
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import sys
+import tempfile
 import time
+import zipfile
+import zlib
 from types import SimpleNamespace
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -54,11 +60,11 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.14.0"
-ACTIONS = {"review_scopes", "send", "now", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
+VERSION = "0.15.0"
+ACTIONS = {"review_scopes", "send", "now", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
-SLOW = {"model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
+SLOW = {"usage": 120, "usage_all": 400, "model": 90, "close": 90, "new": 90, "upload": 60, "update": 660, "install": 700, "conn": 90, "login_start": 40, "logout": 90, "review_scopes": 60, "review_bundle": 90}
 
 
 def log(*a):
@@ -88,6 +94,7 @@ def sha(x):
 
 KEYS = load("passkeys.json", [])          # {node, id, key, count, added, seen}
 LOGINS = load("logins.json", {})          # sha(token) -> {node, cred, start, seen}
+GROUPS = {**{"names": {}, "in": {}, "parent": {}}, **load("groups.json", {})}          # projects and parents, see group_do()
 LABELS = load("labels.json", {})          # "host/key" -> the name shown on the site
 
 
@@ -1099,13 +1106,40 @@ def chat_file(cid):
     return os.path.join("chats", cid + ".json")
 
 
+CHAT_HEADS = {}          # file -> (changed, size, its line in the list), so that thousands of chats are not read again each time
+CHAT_SHOW = 3000
+
+
+def chat_heads(q=""):
+    """The list of chats, newest first; q: only those that hold all of these words, in the title or in a message."""
+    out, words, there = [], q.lower().split()[:8], set()
+    for e in os.scandir(CHATS) if os.path.isdir(CHATS) else []:
+        if not re.fullmatch(r"[0-9a-f]{16}\.json", e.name):
+            continue
+        there.add(e.name)
+        try:
+            st, c = e.stat(), None
+            hit = CHAT_HEADS.get(e.name)
+            if words or not hit or hit[:2] != (st.st_mtime_ns, st.st_size):
+                c = load("chats/" + e.name, None)
+                hit = CHAT_HEADS[e.name] = (st.st_mtime_ns, st.st_size, {"id": c["id"], "title": c["title"], "at": c["at"], "from": c.get("from")})
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if words:
+            text = "\n".join([c["title"], *(m["content"] for m in c["msgs"])]).lower()
+            if not all(w in text for w in words):
+                continue
+        out.append(hit[2])
+    if not words:
+        for f in [f for f in CHAT_HEADS if f not in there]:
+            CHAT_HEADS.pop(f, None)
+    return sorted(out, key=lambda c: -c["at"])[:CHAT_SHOW]
+
+
 async def chat_list(a):
-    out = []
-    for f in os.listdir(CHATS) if os.path.isdir(CHATS) else []:
-        c = load("chats/" + f, None) if re.fullmatch(r"[0-9a-f]{16}\.json", f) else None
-        if c:
-            out.append({"id": c["id"], "title": c["title"], "at": c["at"], "busy": c["id"] in CHAT_BUSY})
-    return {"ok": True, "r": {"chats": sorted(out, key=lambda c: -c["at"])[:200], "keys": (await key_list({}))["r"], "subs": SUBSCRIPTION}}
+    heads = await asyncio.to_thread(chat_heads, str(a.get("q") or "")[:200])
+    out = [{**h, "busy": h["id"] in CHAT_BUSY, "project": GROUPS["in"].get("chat:" + h["id"])} for h in heads]
+    return {"ok": True, "r": {"chats": out, "projects": projects_now(), "keys": (await key_list({}))["r"], "subs": SUBSCRIPTION}}
 
 
 async def chat_open(a):
@@ -1125,6 +1159,8 @@ async def chat_del(a):
             if kinds.pop(f["id"], None) and os.path.exists(file_path(f["id"])):
                 os.remove(file_path(f["id"]))
         save("chatfiles.json", kinds)
+        if GROUPS["in"].pop("chat:" + c["id"], None):
+            save("groups.json", GROUPS)
     return {"ok": True, "r": {}}
 
 
@@ -1310,7 +1346,7 @@ async def chat_send(a):
     c = c or {"id": secrets.token_hex(8), "title": (text.split("\n")[0] or files[0]["name"])[:60], "at": now, "msgs": []}
     if c["id"] in CHAT_BUSY:
         return {"ok": False, "err": "השיחה עוד מחכה לתשובה."}
-    if c["msgs"] and c["msgs"][-1]["role"] == "user":          # the last one got no answer: this replaces it
+    if len(c["msgs"]) > (c.get("n") or 0) and c["msgs"][-1]["role"] == "user":          # the last one got no answer: this replaces it
         c["msgs"].pop()
     c["msgs"].append({"role": "user", "content": text, "at": now, **({"files": files} if files else {})})
     c.update(at=now, who=who, model=model)
@@ -1334,6 +1370,196 @@ async def chat_send(a):
     REVIEW_JOBS.add(t)
     t.add_done_callback(REVIEW_JOBS.discard)
     return {"ok": True, "r": {"id": c["id"]}}
+
+
+# ---- the history of the regular Claude app ----------------------------------------------------------------------
+# From the data export that the person asks for in Claude (Settings > Privacy) and downloads. Nothing is read from
+# claude.ai. The file is not trusted: only conversations.json is read out of the zip, as a stream, one conversation at
+# a time and up to a limit; nothing is unpacked to the disk and no name from the file becomes a path.
+
+IMPORT_ZIP, IMPORT_JSON, IMPORT_ONE, IMPORT_CHATS = 1 << 30, 1 << 30, 16 << 20, 20000
+IMPORT_ON = asyncio.Lock()
+
+
+class BadExport(Exception):
+    pass
+
+
+def each_in(f):
+    """The items of one long JSON list, without holding the list. An item that is too long ends the reading."""
+    dec, utf, buf, pos, done, total = json.JSONDecoder(), codecs.getincrementaldecoder("utf-8-sig")("replace"), "", 0, False, 0
+
+    def more(want):
+        nonlocal buf, pos, done, total
+        buf, pos = buf[pos:], 0
+        while len(buf) < want and not done:
+            b = f.read(1 << 20)
+            total += len(b)
+            if total > IMPORT_JSON:
+                raise BadExport("הקובץ גדול מדי.")
+            done = not b
+            buf += utf.decode(b, final=done)
+
+    def skip():
+        nonlocal pos
+        while True:
+            while pos < len(buf) and buf[pos] in " \t\r\n,":
+                pos += 1
+            if pos < len(buf) or done:
+                return
+            more(1)
+    more(1 << 16)
+    skip()
+    if buf[pos:pos + 1] != "[":
+        raise BadExport("זה לא קובץ ייצוא של Claude.")
+    pos += 1
+    while True:
+        skip()
+        if pos >= len(buf) or buf[pos] == "]":
+            return
+        want = 1 << 18
+        while True:
+            try:
+                item, pos = dec.raw_decode(buf, pos)
+                break
+            except (ValueError, RecursionError):
+                if done or len(buf) - pos > IMPORT_ONE:
+                    raise BadExport("הקובץ פגום או לא שלם.")
+                want = max(want, 2 * (len(buf) - pos))
+                more(want)
+        yield item
+
+
+def when(t):
+    try:
+        return int(datetime.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp())
+    except (ValueError, OverflowError):
+        return None
+
+
+def imported(d):
+    """One exported conversation -> (id, title, time, messages with the text files that came with them), or None."""
+    if not isinstance(d, dict) or not isinstance(d.get("uuid"), str) or not isinstance(d.get("chat_messages"), list):
+        return None
+    msgs, last = [], when(d.get("updated_at")) or when(d.get("created_at")) or 0
+    for m in d["chat_messages"][:5000]:
+        if not isinstance(m, dict) or m.get("sender") not in ("human", "assistant"):
+            continue
+        parts = m.get("content") if isinstance(m.get("content"), list) else []
+        text = "\n\n".join(p["text"] for p in parts if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"].strip())
+        text = (text or (m["text"] if isinstance(m.get("text"), str) else "")).strip()[:400_000]
+        files, names = [], []
+        for k in ("attachments", "files", "files_v2"):
+            for f in m.get(k) if isinstance(m.get(k), list) else []:
+                if not isinstance(f, dict):
+                    continue
+                name = re.sub(r"[\x00-\x1f/\\\\<>\"]", "_", str(f.get("file_name") or ""))[-100:]
+                body = f.get("extracted_content")
+                if name and isinstance(body, str) and 0 < len(body.encode("utf-8", "replace")) <= 400_000 and len(files) < 8:
+                    files.append((name, body.encode("utf-8", "replace")))
+                elif name and name not in names:
+                    names.append(name)
+        text += "".join(f"\n[{n}]" for n in names if n not in [x for x, _ in files])          # the export holds only the name
+        if text.strip() or files:
+            msgs.append(({"role": "user" if m["sender"] == "human" else "assistant", "content": text.strip(), "at": when(m.get("created_at")) or last,
+                          **({"by": "Claude"} if m["sender"] == "assistant" else {})}, files))
+    if not msgs:
+        return None
+    title = str(d.get("name") or "").strip() or msgs[0][0]["content"].split("\n")[0] or msgs[0][1][0][0]
+    return hashlib.sha256(("claude.ai " + d["uuid"]).encode()).hexdigest()[:16], title[:60], last, msgs
+
+
+def import_file(path):
+    """Runs in a thread. A second import of the same chats adds only what is new, and never touches one that went on here."""
+    out, kinds = {"new": 0, "more": 0, "same": 0, "kept": 0, "empty": 0}, load("chatfiles.json", {})
+    os.makedirs(CHATS, mode=0o700, exist_ok=True)
+    os.makedirs(CHAT_FILES, mode=0o700, exist_ok=True)
+    added, gone = {}, set()
+
+    def one(d):
+        got = imported(d)
+        if not got:
+            out["empty"] += 1
+            return
+        cid, title, at, msgs = got
+        old = load(chat_file(cid), None)
+        if old:
+            if cid in CHAT_BUSY or len(old["msgs"]) > old.get("n", 0):
+                out["kept"] += 1
+                return
+            if len(msgs) == len(old["msgs"]) and at <= old["at"]:
+                out["same"] += 1
+                return
+            gone.update(f["id"] for m in old["msgs"] for f in m.get("files", []))
+        keep = []
+        for m, files in msgs:
+            for name, body in files:
+                fid = secrets.token_hex(16)
+                with os.fdopen(os.open(file_path(fid), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as h:
+                    h.write(body)
+                added[fid] = {"name": name, "type": "text/plain", "at": int(time.time())}
+                m.setdefault("files", []).append({"id": fid, "name": name, "type": "text/plain"})
+            keep.append(m)
+        save(chat_file(cid), {"id": cid, "title": title, "at": at, "msgs": keep, "from": "claude", "n": len(keep)})
+        out["more" if old else "new"] += 1
+
+    def run(f):
+        for n, d in enumerate(each_in(f)):
+            if n >= IMPORT_CHATS:
+                raise BadExport("יש בקובץ יותר מדי שיחות.")
+            one(d)
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as z:
+                inside = [i for i in z.infolist() if i.filename.replace("\\", "/").rsplit("/", 1)[-1] == "conversations.json" and not i.is_dir()]
+                if not inside:
+                    raise BadExport("אין בקובץ הזה שיחות של Claude.")
+                for i in inside[:3]:
+                    if i.flag_bits & 1 or i.file_size > IMPORT_JSON:
+                        raise BadExport("הקובץ גדול מדי." if not i.flag_bits & 1 else "הקובץ נעול בסיסמה.")
+                    with z.open(i) as f:
+                        run(f)
+        else:
+            with open(path, "rb") as f:
+                run(f)
+    except (zipfile.BadZipFile, zlib.error, NotImplementedError, EOFError):
+        raise BadExport("הקובץ פגום או לא שלם.")
+    finally:          # what was read before a fault stays, whole
+        kinds = load("chatfiles.json", {})
+        for f in gone:
+            if kinds.pop(f, None) and os.path.exists(file_path(f)):
+                os.remove(file_path(f))
+        kinds.update(added)
+        if added or gone:
+            save("chatfiles.json", kinds)
+    return out
+
+
+async def chat_import(req):
+    """The export file as the body of the request."""
+    if not login_of(req):
+        return bad("צריך להיכנס.", 401)
+    if (req.content_length or 0) > IMPORT_ZIP:
+        return bad("הקובץ גדול מדי.", 413)
+    if IMPORT_ON.locked():
+        return bad("ייבוא אחר עוד רץ.", 409)
+    async with IMPORT_ON:
+        if shutil.disk_usage(DIR).free < 3 * (req.content_length or 0) + (2 << 30):
+            return bad("אין מספיק מקום פנוי בשרת.", 507)
+        with tempfile.TemporaryDirectory(prefix="import-", dir=DIR) as t:
+            p, size = os.path.join(t, "in"), 0
+            with open(p, "wb") as f:
+                async for b in req.content.iter_chunked(1 << 18):
+                    size += len(b)
+                    if size > IMPORT_ZIP:
+                        return bad("הקובץ גדול מדי.", 413)
+                    await asyncio.to_thread(f.write, b)
+            try:
+                r = await asyncio.to_thread(import_file, p)
+            except BadExport as e:
+                return bad(str(e))
+    log(req["node"][1], "import", *(f"{k}={v}" for k, v in r.items()))
+    return web.json_response(r)
 
 
 CHAT_DO = {"key_set": key_set, "key_del": key_del, "key_list": key_list, "chat_list": chat_list, "chat_open": chat_open,
@@ -1473,9 +1699,100 @@ AGENTS.update({"d-" + i: Joined(i) for i in DEVICES})
 CLIENTS = set()
 
 
+# ---- projects and parents: only how the lists are arranged. Nothing here sends, moves or restarts a session ----
+# names: project id -> name. A project someone made is "p-...". A folder is a project by itself, "dir:~/work/x", and is
+# listed here only when it was given another name. in: "host/key" or "chat:ID" -> project. parent: key -> key, one computer.
+
+def folder_of(s):
+    return "dir:" + (s.get("cwd") or "~").rstrip("/")
+
+
+def project_of(place, s):
+    p = GROUPS["in"].get(place)
+    return p if p and (p in GROUPS["names"] or p.startswith("dir:")) else folder_of(s)
+
+
+def parent_of(a, key):
+    p = GROUPS["parent"].get(f"{a.id}/{key}")
+    return p if p and any(s["key"] == p for s in a.sessions or []) else None
+
+
+def projects_now():
+    """Every project there is something in, or that someone made: [{id, name}]."""
+    ids = set(GROUPS["names"]) | set(GROUPS["in"].values()) | {folder_of(s) for a in AGENTS.values() for s in a.sessions or []}
+    ids = {i for i in ids if i in GROUPS["names"] or i.startswith("dir:")}
+    return sorted(({"id": i, "name": GROUPS["names"].get(i) or i.rsplit("/", 1)[-1].removeprefix("dir:") or "~", "folder": i[4:] if i.startswith("dir:") else None}
+                   for i in ids), key=lambda p: p["name"].lower())
+
+
+def hosts_msg():
+    return json.dumps({"t": "hosts", "hosts": hosts_now(), "projects": projects_now()}, ensure_ascii=False)
+
+
+async def group_do(m, a, host):
+    names, of, up = GROUPS["names"], GROUPS["in"], GROUPS["parent"]
+    out, name, pid = {}, re.sub(r"[\x00-\x1f]", " ", str(a.get("name") or "")).strip()[:60], str(a.get("id") or "")[:400]
+    known = {p["id"] for p in projects_now()}
+    if m == "proj_new":
+        if not name:
+            return {"ok": False, "err": "צריך לכתוב שם."}
+        if len(names) >= 500:
+            return {"ok": False, "err": "יש יותר מדי פרויקטים."}
+        out["id"] = "p-" + secrets.token_hex(6)
+        names[out["id"]] = name
+    elif m == "proj_name":
+        if pid not in known:
+            return {"ok": False, "err": "הפרויקט לא נמצא."}
+        if name:
+            names[pid] = name
+        elif pid.startswith("dir:"):          # back to the folder's own name
+            names.pop(pid, None)
+        else:
+            return {"ok": False, "err": "צריך לכתוב שם."}
+    elif m == "proj_del":          # what was in it goes back to its folder; nothing else is deleted
+        if not pid.startswith("p-") or pid not in names:
+            return {"ok": False, "err": "הפרויקט לא נמצא."}
+        del names[pid]
+        for k in [k for k, v in of.items() if v == pid]:
+            del of[k]
+    elif m == "proj_put":
+        if a.get("chat"):
+            place = "chat:" + os.path.basename(chat_file(a["chat"]))[:16]
+            if not os.path.exists(os.path.join(DIR, chat_file(a["chat"]))):
+                return {"ok": False, "err": "השיחה לא נמצאה ברשימה."}
+            own = None
+        else:
+            s = next((s for s in (AGENTS[host].sessions if host in AGENTS else None) or [] if s["key"] == a.get("key")), None)
+            if not s:
+                return {"ok": False, "err": "הסשן לא נמצא."}
+            place, own = f"{host}/{s['key']}", folder_of(s)
+        if pid and pid not in known:
+            return {"ok": False, "err": "הפרויקט לא נמצא."}
+        of.pop(place, None)
+        if pid and pid != own:
+            of[place] = pid
+    elif m == "parent_set":
+        keys = {s["key"] for s in (AGENTS[host].sessions if host in AGENTS else None) or []}
+        key, to = a.get("key"), a.get("parent") or None
+        if key not in keys or to and to not in keys:
+            return {"ok": False, "err": "הסשן לא נמצא."}
+        seen, x = {key}, to
+        while x:
+            if x in seen:
+                return {"ok": False, "err": "סשן לא יכול להיות מתחת לעצמו."}
+            seen.add(x)
+            x = up.get(f"{host}/{x}")
+        up.pop(f"{host}/{key}", None)
+        if to:
+            up[f"{host}/{key}"] = to
+    save("groups.json", GROUPS)
+    await tell_all()
+    return {"ok": True, "r": out}
+
+
 def hosts_now():
     return [{"id": a.id, "label": a.label, "up": a.sessions is not None, "joined": isinstance(a, Joined),
-             "sessions": [dict(s, label=LABELS.get(f"{a.id}/{s['key']}"),
+             "sessions": [dict(s, label=LABELS.get(f"{a.id}/{s['key']}"), project=project_of(f"{a.id}/{s['key']}", s), parent=parent_of(a, s["key"]),
                                review=REVIEWS.get(f"{a.id}/{s['key']}"), split=split_view(f"{a.id}/{s['key']}")) for s in a.sessions or []]}
             for a in AGENTS.values()]
 
@@ -1690,7 +2007,7 @@ async def watch_lists():
 
 
 async def tell_all():
-    msg = json.dumps({"t": "hosts", "hosts": hosts_now()}, ensure_ascii=False)
+    msg = hosts_msg()
     for c in list(CLIENTS):
         if c.last != msg:
             c.last = msg
@@ -1746,6 +2063,8 @@ async def act(c, d):
         save("labels.json", LABELS)
         await tell_all()
         return {"ok": True, "r": {}}
+    if m in ("proj_new", "proj_name", "proj_del", "proj_put", "parent_set"):
+        return await group_do(m, a, d.get("host"))
     if m == "computers":
         return {"ok": True, "r": [{"id": i, "name": n, "this": i == node[0],
                                    "seen": max((k["seen"] for k in [*KEYS, *LOGINS.values()] if k["node"] == i), default=None)}
@@ -1784,7 +2103,7 @@ async def act(c, d):
         return {"ok": False, "err": "פעולה לא מוכרת."}
     if m == "upload" and len(a.get("data", "")) > MAX_FILE * 4 // 3 + 4:
         return {"ok": False, "err": "הקובץ גדול מדי. אפשר לצרף עד 10MB."}
-    if m not in ("keys", "folders", "agents", "conn", "login_state"):
+    if m not in ("keys", "folders", "agents", "conn", "login_state", "usage", "usage_all"):
         log(node[1], m, d["host"], str(a.get("key") or a.get("do") or a.get("tool") or a.get("name") or "")[:60].replace("\n", " "))
     r = await AGENTS[d["host"]].call(m, a, SLOW.get(m, 30))
     c.kick.set()
@@ -1808,7 +2127,7 @@ async def ws(req):
             r = {"ok": False, "err": "הבקשה לא תקינה."}
         await c.send(json.dumps({"t": "res", "n": d.get("n"), **r}, ensure_ascii=False))
     try:
-        await c.send(json.dumps({"t": "hosts", "hosts": hosts_now()}, ensure_ascii=False))
+        await c.send(hosts_msg())
         async for msg in s:
             if msg.type != WSMsgType.TEXT or not login_of(req) or await node_of(req.transport.get_extra_info("peername")[0]) != req["node"]:
                 break
@@ -1926,7 +2245,7 @@ async def main():
         web.get("/app.css", page("app.css", "text/css")),
         web.get("/app.webmanifest", page("app.webmanifest", "application/manifest+json")),
         *(web.get("/" + n, icon(n)) for n in ("icon-192.png", "icon-512.png", "icon-mask.png", "icon-180.png")),
-        web.get("/ws", ws), web.get("/chatfile/{fid}", chat_image), web.get("/api/me", me), web.post("/api/logout", logout),
+        web.get("/ws", ws), web.post("/api/import", chat_import), web.get("/chatfile/{fid}", chat_image), web.get("/api/me", me), web.post("/api/logout", logout),
         web.post("/api/enrol/start", enrol_start), web.post("/api/enrol/finish", enrol_finish),
         web.post("/api/open", open_door), web.post("/api/account/new", account_new), web.post("/api/account/login", account_login),
         web.post("/api/google/start", google_start), web.get("/api/google/back", google_back), web.post("/api/google/finish", google_finish),

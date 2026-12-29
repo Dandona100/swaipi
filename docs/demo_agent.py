@@ -35,6 +35,11 @@ def answer(m, a):
         return {"same": True} if a.get("sig") == "1" else CHAT if a["key"] == "checkout" else dict(CHAT, ask=None)
     if m == "screen":
         return {"same": True} if a.get("sig") else TERM
+    if m in ("usage", "usage_all"):
+        u = {"in": 1200, "out": 84000, "read": 9200000, "write": 410000, "n": 212, "all": 9695200}
+        if m == "usage_all":
+            return {"from": "2026-12-23", "sessions": [{"key": k, "week": u, "total": u} for k in ("website", "checkout", "docs")]}
+        return {"since": "2026-12-20", "total": u, "agents": 520000, "models": [{"model": "Opus 5.6", **u}], "days": [{"day": "2026-12-29", **u, "models": [{"model": "Opus 5.6", **u}]}]}
     if m == "agents":
         return []
     if m == "review_ready":
