@@ -25,16 +25,245 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 OUT = sys.stdout
 sys.stdout = sys.stderr          # imported code logs with print(); keep it off the protocol
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".config/swaipi-agent")
 UPLOADS = os.path.join(HOME, "claude-uploads")
-_sp = importlib.util.spec_from_file_location("sessions_lib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sessions.py"))
-coord = importlib.util.module_from_spec(_sp)
-_sp.loader.exec_module(coord)
-OUT.reconfigure(encoding="utf-8")
+# ---- Windows ---------------------------------------------------------------------------------
+# There is no tmux there. A session is the console that Claude Code runs in, wherever it was opened: Windows lets another
+# program of the same user read that console and type into it. A helper process does it ("agent.py con"), because a
+# process can be attached to one console at a time. Its few commands answer the way tmux does.
+
+WIN = os.name == "nt"
+if WIN:
+    import ctypes
+    from ctypes import wintypes as _w
+    _k = ctypes.WinDLL("kernel32", use_last_error=True)
+    NEW_CONSOLE, NO_WINDOW = 0x10, 0x08000000
+
+    class _COORD(ctypes.Structure):
+        _fields_ = [("X", _w.SHORT), ("Y", _w.SHORT)]
+
+    class _INFO(ctypes.Structure):
+        _fields_ = [("size", _COORD), ("cur", _COORD), ("attr", _w.WORD), ("left", _w.SHORT), ("top", _w.SHORT),
+                    ("right", _w.SHORT), ("bottom", _w.SHORT), ("max", _COORD)]
+
+    class _REC(ctypes.Structure):          # INPUT_RECORD with a key event
+        _fields_ = [("type", _w.WORD), ("down", _w.BOOL), ("rep", _w.WORD), ("vk", _w.WORD), ("sc", _w.WORD),
+                    ("ch", _w.WCHAR), ("ctl", _w.DWORD)]
+    _k.CreateFileW.restype = _k.OpenProcess.restype = _k.CreateMutexW.restype = _w.HANDLE
+    _k.CreateFileW.argtypes = [_w.LPCWSTR, _w.DWORD, _w.DWORD, _w.LPVOID, _w.DWORD, _w.DWORD, _w.HANDLE]
+    _k.OpenProcess.argtypes = [_w.DWORD, _w.BOOL, _w.DWORD]
+    _k.CreateMutexW.argtypes = [_w.LPVOID, _w.BOOL, _w.LPCWSTR]
+    _k.CloseHandle.argtypes = [_w.HANDLE]
+    _k.GetExitCodeProcess.argtypes = [_w.HANDLE, ctypes.POINTER(_w.DWORD)]
+    _k.GetConsoleScreenBufferInfo.argtypes = [_w.HANDLE, ctypes.POINTER(_INFO)]
+    _k.ReadConsoleOutputCharacterW.argtypes = [_w.HANDLE, _w.LPWSTR, _w.DWORD, _COORD, ctypes.POINTER(_w.DWORD)]
+    _k.WriteConsoleInputW.argtypes = [_w.HANDLE, ctypes.POINTER(_REC), _w.DWORD, ctypes.POINTER(_w.DWORD)]
+    VKEYS = {"Enter": (13, "\r", 0), "Escape": (27, "\x1b", 0), "Tab": (9, "\t", 0), "BTab": (9, "\t", 16), "BSpace": (8, "\x08", 0),
+             "Space": (32, " ", 0), "Up": (38, "\0", 256), "Down": (40, "\0", 256), "Left": (37, "\0", 256), "Right": (39, "\0", 256),
+             "DC": (46, "\0", 256), "Home": (36, "\0", 256), "End": (35, "\0", 256), "PPage": (33, "\0", 256), "NPage": (34, "\0", 256)}
+
+    def con_do(q):
+        """In the helper: attach to the console of process q["pid"], read its window or type into it, and leave it."""
+        _k.FreeConsole()
+        if not _k.AttachConsole(q["pid"]):
+            return {"err": "attach %d" % ctypes.get_last_error()}
+        h = None
+        try:
+            n = _w.DWORD()
+            h = _k.CreateFileW("CONIN$" if "keys" in q else "CONOUT$", 0xC0000000, 3, None, 3, 0, None)
+            if "keys" in q:
+                for it in q["keys"]:
+                    if "text" in it:
+                        u = it["text"].encode("utf-16-le")
+                        ev = [(0, u[j:j + 2].decode("utf-16-le", "surrogatepass"), 0) for j in range(0, len(u), 2)]
+                    elif it["key"].startswith("C-"):
+                        c = it["key"][2:].upper()
+                        ev = [(ord(c), chr(ord(c) - 64), 8)]
+                    else:
+                        ev = [VKEYS[it["key"]]]
+                    rs = [_REC(1, d, 1, v, 0, c, ctl) for v, c, ctl in ev for d in (1, 0)]
+                    for j in range(0, len(rs), 256):
+                        p = rs[j:j + 256]
+                        if not _k.WriteConsoleInputW(h, (_REC * len(p))(*p), len(p), ctypes.byref(n)):
+                            return {"err": "write %d" % ctypes.get_last_error()}
+                    time.sleep(0.05)
+                return {}
+            was = None
+            for _ in range(8):          # until two readings are the same: a screen that is being drawn is not read halfway
+                i, rows = _INFO(), []
+                if not _k.GetConsoleScreenBufferInfo(h, ctypes.byref(i)):
+                    return {"err": "read %d" % ctypes.get_last_error()}
+                b = ctypes.create_unicode_buffer(i.size.X + 1)
+                for y in range(i.top, i.bottom + 1):
+                    _k.ReadConsoleOutputCharacterW(h, b, i.size.X, _COORD(0, y), ctypes.byref(n))
+                    rows.append(b[:n.value].rstrip())
+                now = {"rows": rows, "x": i.cur.X, "y": i.cur.Y - i.top, "w": i.size.X}
+                if now == was:
+                    break
+                was = now
+                time.sleep(0.03)
+            return now
+        finally:
+            if h:
+                _k.CloseHandle(h)
+            _k.FreeConsole()
+
+    def con_main():
+        _k.SetConsoleCtrlHandler(None, True)
+        for line in sys.stdin.buffer:
+            try:
+                r = con_do(json.loads(line))
+            except Exception as e:
+                r = {"err": type(e).__name__}
+            OUT.buffer.write(json.dumps(r).encode() + b"\n")
+            OUT.buffer.flush()
+
+    if sys.argv[1:2] == ["con"]:
+        con_main()
+        os._exit(0)
+
+    _run = subprocess.Popen.__init__
+
+    def _quiet(self, *a, **k):          # this program has no window, and nothing it runs may open one by accident
+        if not k.get("creationflags"):
+            k["creationflags"] = NO_WINDOW
+        _run(self, *a, **k)
+    subprocess.Popen.__init__ = _quiet
+    CON, CON_LOCK = {"p": None}, threading.Lock()
+
+    def con(q):
+        with CON_LOCK:
+            for _ in range(2):          # the helper goes down with a console that is closed while it reads
+                try:
+                    if not CON["p"] or CON["p"].poll() is not None:
+                        CON["p"] = subprocess.Popen([sys.executable, "-I", "-X", "utf8", os.path.abspath(__file__), "con"], stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    CON["p"].stdin.write(json.dumps(q).encode() + b"\n")
+                    CON["p"].stdin.flush()
+                    r = CON["p"].stdout.readline()
+                    if r:
+                        return json.loads(r)
+                except (OSError, ValueError):
+                    pass
+                CON["p"].kill()
+                CON["p"] = None
+            return {"err": "gone"}
+
+    RTL = re.compile("[\u0590-\u08ff]")
+    HEAD = re.compile(r"(\s*(?:[❯●⎿]\s*)?(?:\d+\.\s+)?(?:\[.\]\s+)?)(.*)")
+    LATIN_RUN = re.compile("[A-Za-z0-9](?:[^\u0590-\u08ff]*[A-Za-z0-9])?")
+    RTL_RUN = re.compile("[\u0590-\u08ff](?:[^A-Za-z0-9]*[\u0590-\u08ff])?")
+
+    def logical(line):
+        """On Windows Claude Code writes Hebrew and Arabic to the screen already turned around. Back to the order it is typed in."""
+        if not RTL.search(line):
+            return line
+        lead, t = HEAD.match(line).groups()
+        letters = [bool(RTL.match(c)) for c in t if c.isalpha()]
+        if letters[0] or letters[-1] and sum(letters) * 3 >= len(letters):          # a line in Hebrew: all of it, then its English words and numbers back
+            return lead + LATIN_RUN.sub(lambda x: x.group(0)[::-1], t[::-1])
+        return lead + RTL_RUN.sub(lambda x: x.group(0)[::-1], t)
+
+    def _tmux(*a):
+        """The tmux commands used below, for a pane named %PID."""
+        def say(text="", rc=0):
+            return subprocess.CompletedProcess(a, rc, text, "")
+        t = a[a.index("-t") + 1] if "-t" in a else ""
+        if not re.fullmatch(r"%\d+", t):
+            return say(rc=0 if a[0] == "list-panes" else 1)
+        pid = int(t[1:])
+        if a[0] == "send-keys":
+            k = list(a[a.index("-t") + 2:])
+            keys = [{"text": x} for x in k[1:] if x != "--"] if k[0] == "-l" else [{"key": x} for x in k]
+            return say(rc=1 if "err" in con({"pid": pid, "keys": keys}) else 0)
+        if a[0] == "kill-pane":
+            return say(rc=subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True).returncode)
+        r = con({"pid": pid})
+        if "err" in r:
+            return say("0 0 1 80 0" if a[0] == "display-message" else "", 1)
+        if a[0] == "display-message":
+            return say(f"{r['x']} {r['y']} {len(r['rows'])} {r['w']} 1")
+        rows = r["rows"]
+        if "-e" in a:          # a suggestion is told from typed text by the cursor, which stays before it
+            rows = [("\x1b[2m" + l + "\x1b[0m" if l.startswith("❯") and (i == r["y"] and r["x"] <= 2 or l.startswith('❯ Try "')) else l) for i, l in enumerate(rows)]
+        return say("\n".join(logical(l) for l in rows) + "\n")
+
+    def _alive(pid):
+        h = _k.OpenProcess(0x1000, False, int(pid or 0))
+        if not h:
+            return False
+        c = _w.DWORD()
+        _k.GetExitCodeProcess(h, ctypes.byref(c))
+        _k.CloseHandle(h)
+        return c.value == 259
+
+    def _sessions():
+        out, seen = [], set()
+        for f in sorted(glob.glob(os.path.join(HOME, ".claude/sessions/*.json"))):
+            try:
+                with open(f, encoding="utf-8") as h:
+                    s = json.load(h)
+            except (OSError, ValueError):
+                continue
+            if s.get("kind") != "interactive" or not s.get("name") or not _alive(s.get("pid")):
+                continue
+            # a name that Claude gave may change while the session runs; its key may not
+            key = s["name"] if s.get("nameSource") == "user" else "s-" + str(s.get("sessionId"))[:8]
+            key = key if key not in seen else f"{key}-{s['pid']}"
+            seen.add(key)
+            out.append({"pid": s["pid"], "name": s["name"], "key": key, "sid": s.get("sessionId"), "cwd": s.get("cwd"),
+                        "status": s.get("status"), "pane": f"%{s['pid']}", "rc": False})
+        return out
+
+    def _transcript(sid):
+        t = glob.glob(os.path.join(HOME, ".claude/projects/*", sid + ".jsonl")) if sid else []
+        return t[0] if t else None
+
+    def _type_line(pane, cmd):
+        """Type a command and press Enter only when exactly it is in the box."""
+        _tmux("send-keys", "-t", pane, "-l", cmd)
+        time.sleep(1)
+        got = [l for l in _tmux("capture-pane", "-p", "-t", pane).stdout.splitlines() if l.startswith("❯")]
+        if not got or re.sub(r"\s", "", got[-1]) != "❯" + cmd.replace(" ", ""):
+            _tmux("send-keys", "-t", pane, *["BSpace"] * (len(cmd) + 2))
+            return False
+        _tmux("send-keys", "-t", pane, "Enter")
+        return True
+
+    def console(name, cwd, sid=None):
+        """A session in a window of its own, minimized."""
+        si = subprocess.STARTUPINFO()
+        si.dwFlags, si.wShowWindow = 1, 7
+        p = subprocess.Popen([claude_exe(), *(["--resume", sid] if sid else []), "--settings", '{"remoteControlAtStartup":false}', "--name", name],
+                             cwd=cwd, creationflags=NEW_CONSOLE, startupinfo=si, env={**os.environ, "WT_SESSION": "swaipi"})
+        return f"%{p.pid}"
+
+    def keep():
+        """What Windows starts at sign-in: the agent, again and again, one of it."""
+        m = _k.CreateMutexW(None, False, "swaipi-agent")
+        if not m or ctypes.get_last_error() == 183:
+            os._exit(0)
+        while True:
+            t = time.time()
+            rc = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.abspath(__file__), "link"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            if rc == 3:          # not joined any more
+                os._exit(0)
+            time.sleep(1 if time.time() - t > 60 else 10)
+
+if WIN:
+    coord = SimpleNamespace(MAC=False, HOST=os.environ.get("COMPUTERNAME", ""), tmux=_tmux, sessions=_sessions, transcript=_transcript, type_line=_type_line)
+else:
+    _sp = importlib.util.spec_from_file_location("sessions_lib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sessions.py"))
+    coord = importlib.util.module_from_spec(_sp)
+    _sp.loader.exec_module(coord)
+if OUT:
+    OUT.reconfigure(encoding="utf-8")
 MAC = coord.MAC
 tmux = coord.tmux
 if os.environ.get("CW_ONLY"):        # tests: this agent sees only the named session
@@ -137,7 +366,7 @@ def m_list(a):
     out = []
     for s in coord.sessions():
         d = extra.get(s["pid"], {})
-        out.append({"key": s["key"], "name": s["name"], "cwd": (s["cwd"] or "").replace(HOME, "~", 1),
+        out.append({"key": s["key"], "name": s["name"], "cwd": (s["cwd"] or "").replace(HOME, "~", 1).replace(os.sep, "/"),
                     "status": s["status"], "waitingFor": d.get("waitingFor"),
                     "since": d.get("statusUpdatedAt"), "protected": bool(PROTECTED.search(s["key"])),
                     "control": bool(s.get("pane")), "kind": "claude",
@@ -244,10 +473,24 @@ def box_empty(pane):
     return bool(colored) and "\x1b[2m" in colored[-1]       # only a dim suggestion
 
 
+def paste(pane, text):
+    if WIN:
+        tmux("send-keys", "-t", pane, "-l", "\x1b[200~" + text + "\x1b[201~")
+        return
+    buf = f"cw-{os.getpid()}-{threading.get_ident()}"
+    subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=text.encode(), timeout=15, check=True)
+    tmux("paste-buffer", "-d", "-p", "-r", "-b", buf, "-t", pane)
+
+
 def need_box(s):
     if parse_ask(plain(s["pane"])):
         raise Refused("הסשן מחכה לתשובה על שאלה. צריך לענות עליה קודם.")
     e = box_empty(s["pane"])
+    for _ in range(6 if WIN else 0):          # between two drawings of the screen
+        if e is not None:
+            break
+        time.sleep(0.3)
+        e = box_empty(s["pane"])
     if e is None:
         raise Refused("לא רואים שורת כתיבה במסך של הסשן. כדאי לפתוח את הטרמינל.")
     if not e:
@@ -262,10 +505,18 @@ def m_send(a):
     s = find(a["key"])
     with lock_of(s["key"]):
         need_box(s)
-        buf = f"cw-{os.getpid()}-{threading.get_ident()}"
-        subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=text.encode(), timeout=15, check=True)
-        tmux("paste-buffer", "-d", "-p", "-r", "-b", buf, "-t", s["pane"])
+        paste(s["pane"], text)
         time.sleep(0.6 + min(2.0, len(text) / 20000))
+        for n in range(3 if WIN else 0):          # Windows loses what is typed now and then: it never reaches the box
+            for _ in range(8 + len(text) // 500):
+                if box_empty(s["pane"]) is False:
+                    break
+                time.sleep(0.3)
+            else:
+                if n < 2 and box_empty(s["pane"]):
+                    paste(s["pane"], text)
+                    continue
+            break
         if box_empty(s["pane"]) is not False:
             raise Refused("ההודעה לא הופיעה בשורת הכתיבה, ולכן לא נשלחה. כדאי לבדוק בטרמינל.")
         for _ in range(3):
@@ -295,9 +546,7 @@ def m_paste(a):
     text = "".join(c for c in a["text"].replace("\r\n", "\n")[:200000] if c in "\n\t" or (ord(c) >= 32 and not 127 <= ord(c) < 160))
     s = find(a["key"])
     with lock_of(s["key"]):
-        buf = f"cw-{os.getpid()}-{threading.get_ident()}"
-        subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=text.encode(), timeout=15, check=True)
-        tmux("paste-buffer", "-d", "-p", "-r", "-b", buf, "-t", s["pane"])
+        paste(s["pane"], text)
     return {}
 
 
@@ -660,6 +909,10 @@ def start(name, cwd, sid=None):
     """Each session gets a tmux session of its own, with the same name."""
     if "'" in cwd or not os.path.isdir(cwd):
         raise Refused("התיקייה לא נמצאה.")
+    if WIN:
+        if any(name in (s["key"], s["name"]) for s in coord.sessions()):
+            raise Refused("כבר יש סשן בשם הזה.")
+        return console(name, cwd, sid)
     if tmux("has-session", "-t", "=" + name).returncode == 0:
         raise Refused("כבר יש סשן בשם הזה.")
     res = f"--resume {sid} " if sid else ""
@@ -669,10 +922,10 @@ def start(name, cwd, sid=None):
         raise Refused("הסשן לא נפתח.")
 
 
-def trust(name):
+def trust(name, pane=None):
     """The person chose a folder where sessions already run: say Yes to "Trust this folder?",
     in the window opened a moment ago and nowhere else. (Its default is No, which exits.)"""
-    pane = f"={name}:"
+    pane = pane or f"={name}:"
     for _ in range(25):
         time.sleep(1)
         lines = plain(pane)
@@ -692,12 +945,13 @@ def m_new(a):
         raise Refused("אפשר לפתוח סשן רק בתיקייה שכבר יש או היה בה סשן.")
     if a.get("kind", "claude") != "claude":
         return new_tool(a["kind"], a["name"], a["cwd"])
-    start(a["name"], a["cwd"])
-    trust(a["name"])
+    trust(a["name"], start(a["name"], a["cwd"]))
     return {}
 
 
 def new_tool(kind, name, cwd):
+    if WIN:
+        raise Refused("ב-Windows אפשר לפתוח מכאן רק סשן של Claude.")
     if kind not in TOOLS or not shutil.which(kind):
         raise Refused("התוכנה לא מותקנת במחשב הזה.")
     if any(s["key"] == name for s in coord.sessions() + tool_sessions()):
@@ -717,8 +971,7 @@ def m_reopen(a):
     c = next((c for c in closed if c["sid"] == a["sid"]), None)
     if not c:
         raise Refused("השיחה לא נמצאה ברשימה.")
-    start(c["window"], c["cwd"], c["sid"])
-    trust(c["window"])
+    trust(c["window"], start(c["window"], c["cwd"], c["sid"]))
     save("closed.json", [x for x in closed if x["sid"] != c["sid"]])
     return {}
 
@@ -730,7 +983,7 @@ def m_close(a):
         tmux("kill-pane", "-t", s["pane"])
         return {}
     with lock_of(s["key"]):
-        w = tmux("display-message", "-p", "-t", s["pane"], "#{session_name}\t#W\t#{window_panes}").stdout.rstrip("\n").split("\t")
+        w = [s["name"], s["name"], "1"] if WIN else tmux("display-message", "-p", "-t", s["pane"], "#{session_name}\t#W\t#{window_panes}").stdout.rstrip("\n").split("\t")
         if len(w) != 3 or w[2] != "1":
             raise Refused("אפשר לסגור מכאן רק סשן שרץ בחלון משלו.")
         name = w[0]
@@ -739,7 +992,7 @@ def m_close(a):
         closed = [c for c in load("closed.json", []) if c["sid"] != s["sid"]]
         save("closed.json", ([{"name": s["name"], "window": name, "cwd": s["cwd"], "sid": s["sid"],
                                "at": int(time.time())}] + closed)[:30])
-        if tmux("kill-session", "-t", "=" + name).returncode:
+        if (tmux("kill-pane", "-t", s["pane"]) if WIN else tmux("kill-session", "-t", "=" + name)).returncode:
             raise Refused("הסגירה נכשלה.")
     return {}
 
@@ -754,6 +1007,12 @@ def m_restart(a):
             raise Refused("הסשן עובד עכשיו. כדאי לעצור אותו או לחכות שיסיים.")
         if not re.fullmatch(r"[0-9a-f-]{36}", s["sid"] or "") or "'" in s["name"]:
             raise Refused("ההפעלה מחדש נכשלה.")
+        if WIN:
+            if tmux("kill-pane", "-t", s["pane"]).returncode:
+                raise Refused("ההפעלה מחדש נכשלה.")
+            time.sleep(1)
+            console(s["name"], s["cwd"], s["sid"])
+            return {}
         ok = tmux("respawn-pane", "-k", "-t", s["pane"], "-c", s["cwd"], f"'{claude_exe()}' --resume {s['sid']} --settings "
                   f"'{{\"remoteControlAtStartup\":false}}' --name '{s['name']}'; exec {'zsh' if MAC else 'bash'}").returncode == 0
         if not ok:
@@ -766,7 +1025,7 @@ def m_upload(a):
     data = base64.b64decode(a["data"], validate=True)
     os.makedirs(UPLOADS, mode=0o700, exist_ok=True)
     p = os.path.join(UPLOADS, time.strftime("%Y%m%d-%H%M%S-") + os.urandom(2).hex() + "-" + name)
-    with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+    with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
         f.write(data)
     return {"path": p}
 
@@ -914,10 +1173,10 @@ def codex_home():
     return h if h in codex_homes() else os.path.join(HOME, ".codex")
 
 
-def end_group(p, sig=signal.SIGKILL):
+def end_group(p, sig=getattr(signal, "SIGKILL", signal.SIGTERM)):
     """End a helper with everything it started (codex is a wrapper around another process)."""
     try:
-        os.killpg(p.pid, sig)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True) if WIN else os.killpg(p.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -1075,7 +1334,7 @@ def m_commands(a):
         for f in glob.glob(os.path.join(home, "skills/synced", mine, "*/SKILL.md")):
             more["anthropic-skills:" + os.path.basename(os.path.dirname(f))] = f
         for d in sorted(glob.glob(os.path.join(home, "plugins/synced", mine, "*/"))):
-            more.update(commands_in(d.rstrip("/"), os.path.basename(d.rstrip("/")).split("~")[0] + ":"))
+            more.update(commands_in(d.rstrip("/\\"), os.path.basename(d.rstrip("/\\")).split("~")[0] + ":"))
     out = [{"name": k, "what": v} for k, v in BUILT_IN.items() if k not in own]
     for group in (own, more):
         for name in sorted(group):
@@ -1160,7 +1419,7 @@ def used_by(sid):
     main, subs = {}, {}
 
     def work():
-        if not MAC:          # a long first reading gives way to everything else on this computer; the thread ends with it
+        if not MAC and not WIN:          # a long first reading gives way to everything else on this computer; the thread ends with it
             try:
                 os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
             except OSError:
@@ -1293,7 +1552,7 @@ def limits_kept():
 
 def limits_asked():
     """Without the switcher: Claude Code's own /usage. It uses no tokens and starts no conversation."""
-    out = run_gui([shutil.which("claude", path=os.path.join(HOME, ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")) or "claude",
+    out = run_gui([shutil.which("claude", path=os.pathsep.join([os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")])) or "claude",
                    "-p", "/usage", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""], 45)
     return {"read": int(time.time()), "windows": [
         {"kind": "five" if w == "Current session" else "week" if name == "all models" else "model", "name": name if name and name != "all models" else None,
@@ -1410,6 +1669,8 @@ def m_install(a):
     tool = a["tool"]
     if tool not in TOOLS:
         raise Refused("פעולה לא מוכרת.")
+    if WIN:
+        raise Refused("ב-Windows אפשר לפתוח מכאן רק סשן של Claude.")
     if shutil.which(tool):
         return {}
     with lock_of("install"), tempfile.TemporaryDirectory(prefix="cw-install-") as t:
@@ -1612,10 +1873,12 @@ def link(pool):
                     wait = 2
                     pool.submit(handle, json.loads(line))
         except FileNotFoundError:
-            sys.exit("not joined")
+            os._exit(3)
         except (OSError, ValueError, KeyError) as e:
             print("link:", type(e).__name__, file=sys.stderr, flush=True)
         if my_sha() != SHA:          # the server sent a newer copy of this file
+            if WIN:
+                os._exit(0)          # keep() starts it again
             os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__), "link"])
         time.sleep(wait)
         wait = min(60, wait * 2)
@@ -1625,6 +1888,8 @@ def main():
     global SHA
     SHA = my_sha()
     pool = ThreadPoolExecutor(16)
+    if WIN and sys.argv[1:] == ["keep"]:
+        keep()
     if sys.argv[1:] == ["link"]:
         link(pool)
     for line in sys.stdin:

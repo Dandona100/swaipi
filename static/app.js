@@ -852,14 +852,14 @@ async function connections() {
   const boxes = hosts.map(h => el("div", {}, el("h2", {text: T(h.label)}), el("p", {class: "n", text: h.up ? T("בודקים...") : T("אין כרגע חיבור למחשב הזה")})));
   S.replaceChildren(el("div", {}, el("h2", {text: T("מחשבים במערכת")}), el("p", {class: "n", text: T("אחרי ההוספה הסשנים של המחשב מופיעים כאן, והשמות וההגדרות משותפים לכל המחשבים.")}),
     ...hosts.filter(h => h.joined).map(h => row(h.label, h.up ? T("מחובר") : T("אין כרגע חיבור למחשב הזה"), el("button", {class: "sm", text: T("הסרה"), onclick: async () => { if (await box(T(`להסיר את ${h.label}?`), T("הסשנים שלו ימשיכו לרוץ, אבל לא יופיעו כאן."), T("הסרה"))) try { await act("join_del", {id: h.id}); setTimeout(connections, 500) } catch {} }}))),
-    row(T("מחשב חדש"), T("Linux או Mac שמחובר לרשת הפרטית שלך ב-Tailscale"), el("button", {class: "sm", text: T("הוספת מחשב"), onclick: addComputer}))), ...boxes);
+    row(T("מחשב חדש"), T("Linux, Mac או Windows שמחובר לרשת הפרטית שלך ב-Tailscale"), el("button", {class: "sm", text: T("הוספת מחשב"), onclick: addComputer}))), ...boxes);
   hosts.forEach((h, n) => h.up && machine(h, boxes[n], no));
 }
 async function addComputer() {
   const name = el("input", {type: "text", required: true, maxlength: 30}), enter = el("input", {type: "checkbox"});
   if (!await box(T("הוספת מחשב"), null, T("המשך"), [{label: T("שם"), el: name}], [el("label", {class: "tick"}, enter, el("span", {text: T("לאפשר למחשב הזה גם להיכנס לאתר")}))])) return;
   try { const r = await act("join_new", {name: name.value, enter: enter.checked});
-    await box(T("פקודה אחת במחשב החדש"), T("פותחים בו טרמינל ומריצים את הפקודה. היא טובה לפעם אחת, ל-15 דקות. אם Claude Code לא מותקן, היא תתקין גם אותו."), null, [], [el("pre", {class: "cmd", dir: "ltr", text: r.cmd}), el("button", {type: "button", class: "go", text: T("העתקה"), onclick: () => navigator.clipboard.writeText(r.cmd).then(() => toast("הפקודה הועתקה"), () => toast("לא הצלחתי להעתיק. אפשר לסמן את הפקודה ולהעתיק."))})]); connections() } catch {}
+    await box(T("פקודה אחת במחשב החדש"), T("פותחים בו טרמינל ומריצים את הפקודה. היא טובה לפעם אחת, ל-15 דקות. אם Claude Code לא מותקן, היא תתקין גם אותו."), null, [], [["Linux, Mac", r.cmd], ["Windows (PowerShell)", r.windows]].flatMap(([where, cmd]) => [el("h3", {dir: "ltr", text: where}), el("pre", {class: "cmd", dir: "ltr", text: cmd}), el("button", {type: "button", class: "sm", text: T("העתקה"), onclick: () => navigator.clipboard.writeText(cmd).then(() => toast("הפקודה הועתקה"), () => toast("לא הצלחתי להעתיק. אפשר לסמן את הפקודה ולהעתיק."))})])); connections() } catch {}
 }
 async function machine(h, D, no) {
   let c; try { c = await ask("conn", {}, h.id) } catch (e) { if (here("conn", no)) D.lastChild.textContent = T(e.message); return }

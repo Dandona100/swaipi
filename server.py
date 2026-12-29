@@ -75,7 +75,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.17.3"
+VERSION = "0.18.0"
 ACTIONS = {"review_scopes", "send", "now", "commands", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -1295,7 +1295,7 @@ async def keep_links():
 
 
 async def join(req, ip):
-    """/join/CODE: the script; /join/CODE/agent.py and sessions.py: its files; POST /join/CODE: the token, once."""
+    """/join/CODE: the script; /join/CODE/windows: the one for Windows; /join/CODE/agent.py and sessions.py: its files; POST /join/CODE: the token, once."""
     parts = req.path.split("/")[2:]
     code = parts[0] if parts else ""
     for k in [k for k, j in JOINS.items() if time.time() > j["until"]]:
@@ -1315,12 +1315,12 @@ async def join(req, ip):
         WHO.clear()
         log("joined", j["name"])
         return web.Response(text=tok)
-    f = {(): os.path.join(HERE, "static", "join.sh"), ("agent.py",): os.path.join(HERE, "agent.py"), ("sessions.py",): os.path.join(HERE, "sessions.py")}.get(tuple(parts[1:]))
+    f = {(): os.path.join(HERE, "static", "join.sh"), ("windows",): os.path.join(HERE, "static", "join.ps1"), ("agent.py",): os.path.join(HERE, "agent.py"), ("sessions.py",): os.path.join(HERE, "sessions.py")}.get(tuple(parts[1:]))
     if req.method != "GET" or not f:
         return web.Response(status=404)
     with open(f, encoding="utf-8") as h:
         t = h.read()
-    if len(parts) == 1:
+    if len(parts) == 1 or parts[1] == "windows":
         t = t.replace("@SITE@", ORIGIN).replace("@CODE@", code).replace("@HOST@", NAME).replace("@PORT@", str(PORT + 1))
     return web.Response(text=t)
 
@@ -1334,7 +1334,7 @@ async def join_do(d, a, node):
             return {"ok": False, "err": "הבקשה לא תקינה."}
         code = secrets.token_urlsafe(24)
         JOINS[sha(code)] = {"name": name, "enter": bool(a.get("enter")), "until": time.time() + 900}
-        r = {"cmd": f"curl -fsSL {ORIGIN}/join/{code} | bash"}
+        r = {"cmd": f"curl -fsSL {ORIGIN}/join/{code} | bash", "windows": f"irm {ORIGIN}/join/{code}/windows | iex"}
     else:
         did = str(a["id"]).removeprefix("d-")
         if did not in DEVICES:

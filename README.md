@@ -22,7 +22,7 @@ A private site and iPhone app for the Claude Code, Codex and Grok Build sessions
 
 ## Install
 
-Linux with Python 3.12+, tmux and [Tailscale](https://tailscale.com) (HTTPS certificates enabled), or [an address of your own](#your-own-address). Claude Code on each computer that runs sessions.
+Linux with Python 3.12+, tmux and [Tailscale](https://tailscale.com) (HTTPS certificates enabled), or [an address of your own](#your-own-address). Claude Code on each computer that runs sessions. On Windows it needs Python 3.9+ and no tmux.
 
 ```
 sudo tailscale set --operator=$USER
@@ -32,7 +32,7 @@ git clone https://github.com/Dandona100/swaipi && cd swaipi && ./install.sh
 1. Open the address it prints. You get in without a password.
 2. Set an email and a password. Until then, every device of yours on Tailscale gets in without one.
 3. **Phone:** Settings > Connect a phone.
-4. **More computers:** Connections > Add computer.
+4. **More computers:** Connections > Add computer. Linux, Mac or Windows.
 
 ### Your own address
 

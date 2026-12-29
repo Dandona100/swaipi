@@ -24,7 +24,7 @@
 
 ## התקנה
 
-‏Linux עם Python 3.12 ומעלה, tmux ו-[Tailscale](https://tailscale.com) (עם תעודות HTTPS), או [כתובת משלכם](#כתובת-משלכם). ‏Claude Code בכל מחשב שמריץ סשנים.
+‏Linux עם Python 3.12 ומעלה, tmux ו-[Tailscale](https://tailscale.com) (עם תעודות HTTPS), או [כתובת משלכם](#כתובת-משלכם). ‏Claude Code בכל מחשב שמריץ סשנים. ב-Windows צריך Python 3.9 ומעלה, בלי tmux.
 
 </div>
 
@@ -38,7 +38,7 @@ git clone https://github.com/Dandona100/swaipi && cd swaipi && ./install.sh
 1. פותחים את הכתובת שמופיעה בסוף ההתקנה. נכנסים בלי סיסמה.
 2. מגדירים אימייל וסיסמה. עד אז כל מכשיר שלכם ב-Tailscale נכנס בלעדיהם.
 3. **טלפון:** הגדרות > חיבור טלפון.
-4. **מחשבים נוספים:** חיבורים > הוספת מחשב.
+4. **מחשבים נוספים:** חיבורים > הוספת מחשב. ‏Linux, ‏Mac או Windows.
 
 ### כתובת משלכם
 
