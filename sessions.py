@@ -10,6 +10,7 @@ import time
 
 HOME = os.path.expanduser("~")
 HOST = socket.gethostname()
+KEYS_ARE_NAMES = True          # agent.py keeps the key of a session whose name changed
 MAC = sys.platform == "darwin"
 if MAC:                      # launchd gives no locale; tmux needs one to print UTF-8
     os.environ["LC_ALL"] = "en_US.UTF-8"

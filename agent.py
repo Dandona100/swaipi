@@ -264,6 +264,41 @@ else:
     _sp.loader.exec_module(coord)
 if OUT:
     OUT.reconfigure(encoding="utf-8")
+def load(name, default):
+    try:
+        with open(os.path.join(STATE, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save(name, data):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    p = os.path.join(STATE, name)
+    with open(p + ".tmp", "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+
+
+if WIN or getattr(coord, "KEYS_ARE_NAMES", False):
+    _live = coord.sessions
+    _keys_lock = threading.Lock()
+
+    def _steady():
+        """There a session is known by its name, and a name may change: it keeps the key it had when it was first seen."""
+        out = _live()
+        with _keys_lock:
+            kept = load("keys.json", {})
+            new = {str(s["sid"]): kept.get(str(s["sid"])) or kept.get(f"pid-{s['pid']}") or s["key"] for s in out}
+            new.update({f"pid-{s['pid']}": new[str(s["sid"])] for s in out})          # /clear gives the same process another conversation
+            seen = set()
+            for s in out:
+                s["key"] = new[str(s["sid"])] if new[str(s["sid"])] not in seen else f"{s['key']}-{s['pid']}"
+                seen.add(s["key"])
+            if any(kept.get(k) != v for k, v in new.items()):
+                save("keys.json", dict(list({**{k: v for k, v in kept.items() if not k.startswith("pid-")}, **new}.items())[-500:]))
+        return out
+    coord.sessions = _steady
 MAC = coord.MAC
 tmux = coord.tmux
 if os.environ.get("CW_ONLY"):        # tests: this agent sees only the named session
@@ -368,6 +403,7 @@ def m_list(a):
         d = extra.get(s["pid"], {})
         out.append({"key": s["key"], "name": s["name"], "cwd": (s["cwd"] or "").replace(HOME, "~", 1).replace(os.sep, "/"),
                     "status": s["status"], "waitingFor": d.get("waitingFor"),
+                    "called": d.get("name"), "link": d.get("bridgeSessionId"),          # its name in Claude itself
                     "since": d.get("statusUpdatedAt"), "protected": bool(PROTECTED.search(s["key"])),
                     "control": bool(s.get("pane")), "kind": "claude",
                     "last": None if s["status"] == "busy" else last_words(s["sid"])})
@@ -539,6 +575,41 @@ def m_now(a):
             raise Refused("הסשן מחכה לתשובה על שאלה. צריך לענות עליה קודם.")
         tmux("send-keys", "-t", s["pane"], "C-x", "C-s")          # the same as Ctrl+Enter, and it works in every terminal
     return {}
+
+
+def m_name(a):
+    """Give the session its fixed name in Claude Code itself, which passes it on to the Claude app. Uses no tokens and works in the middle of a turn."""
+    name = " ".join("".join(c for c in str(a["name"]) if ord(c) >= 32 and not 127 <= ord(c) < 160).split())[:40]
+    s = find(a["key"])
+    if not name or s.get("kind", "claude") != "claude":
+        raise Refused("הפעולה לא נתמכת בסשן הזה.")
+
+    def called():
+        try:
+            with open(os.path.join(HOME, ".claude/sessions", f"{s['pid']}.json"), encoding="utf-8") as f:
+                return json.load(f).get("name")
+        except (OSError, ValueError):
+            return None
+    cmd = "/rename " + name
+    with lock_of(s["key"]):
+        need_box(s)
+        for _ in range(3):
+            tmux("send-keys", "-t", s["pane"], "-l", cmd)
+            time.sleep(0.8)
+            box = [l for l in plain(s["pane"]) if l.startswith("❯")]
+            if box and box[-1][1:].replace("\xa0", " ").strip().startswith("/rename"):
+                break
+            if box_empty(s["pane"]) is False:          # something else is there: only what was typed here is taken back
+                tmux("send-keys", "-t", s["pane"], *["BSpace"] * len(cmd))
+                raise Refused("השם לא נכתב כמו שצריך, ולכן לא נשלח.")
+        else:
+            raise Refused("השם לא נכתב כמו שצריך, ולכן לא נשלח.")
+        tmux("send-keys", "-t", s["pane"], "Enter")
+        for _ in range(16):
+            time.sleep(0.3)
+            if called() == name:
+                return {}
+    raise Refused("Claude לא קיבל את השם.")
 
 
 def m_paste(a):
@@ -873,22 +944,6 @@ def m_chat(a):
 
 
 # ---- sessions: new, close, reopen, restart ----------------------------------------------------------
-
-def load(name, default):
-    try:
-        with open(os.path.join(STATE, name)) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
-
-
-def save(name, data):
-    os.makedirs(STATE, mode=0o700, exist_ok=True)
-    p = os.path.join(STATE, name)
-    with open(p + ".tmp", "w") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(p + ".tmp", p)
-
 
 def not_protected(s):
     if PROTECTED.search(s["key"]):

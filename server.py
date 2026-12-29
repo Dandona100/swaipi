@@ -75,7 +75,7 @@ WHOIS_KEEP_S = 30
 MAX_WS = 16 << 20
 MAX_FILE = 10 << 20
 
-VERSION = "0.18.3"
+VERSION = "0.19.0"
 ACTIONS = {"review_scopes", "send", "now", "commands", "limits", "usage", "usage_all", "keys", "paste", "answer", "stop", "mode", "model", "folders", "new", "reopen", "close",
            "restart", "upload", "update", "agents", "conn", "install", "login_start", "login_state", "login_cancel", "logout",
            "codex_use"}
@@ -110,7 +110,7 @@ def sha(x):
 KEYS = load("passkeys.json", [])          # {node, id, key, count, added, seen}
 LOGINS = load("logins.json", {})          # sha(token) -> {node, cred, start, seen}
 GROUPS = {**{"names": {}, "in": {}, "parent": {}}, **load("groups.json", {})}          # projects and parents, see group_do()
-LABELS = load("labels.json", {})          # "host/key" -> the name shown on the site
+LABELS = load("labels.json", {})          # "host/key" -> its fixed name: shown on the site, and given back when Claude changes it
 
 
 def make_code():
@@ -1662,12 +1662,45 @@ async def look_all(old=0):
         LOOKED["t"] = time.monotonic()
 
 
+NAMED = {}          # "host/key" -> {link, t, n, busy}: what was last done to keep a fixed name
+NAMING = set()
+
+
+async def give_name(a, k, key, want, link):
+    n = NAMED[k]
+    r = await a.call("name", {"key": key, "name": want}, 30)
+    n.update(busy=False, t=time.monotonic(), n=0 if r["ok"] else n["n"] + 1, link=link if r["ok"] else n["link"])
+    if r["ok"] or n["n"] == 5:
+        log("name", k, "set" if r["ok"] else "not set: " + str(r["err"]))
+
+
+def keep_names():
+    """A session with a fixed name gets it back in Claude too: when Claude gave it another, and when it moved to
+    another entry in the Claude app, which opens without a name."""
+    for a in AGENTS.values():
+        for s in a.sessions or []:
+            k = f"{a.id}/{s['key']}"
+            want = LABELS.get(k)
+            if not want or not s.get("called") or not s.get("control"):
+                continue
+            n = NAMED.setdefault(k, {"link": s.get("link"), "t": -1e9, "n": 0, "busy": False})
+            if s["called"] == want and (not s.get("link") or s["link"] == n["link"]):
+                continue
+            if n["busy"] or time.monotonic() - n["t"] < (6 if n["n"] < 5 else 120):          # a question on screen, or half a message in the box: later
+                continue
+            n["busy"] = True
+            t = asyncio.create_task(give_name(a, k, s["key"], want, s.get("link")))
+            NAMING.add(t)
+            t.add_done_callback(NAMING.discard)
+
+
 async def watch_lists():
     """While someone is signed in: the session list of every machine, every 2 seconds."""
     while True:
         push = bool(PUSH) and push_ready()
-        if CLIENTS or push:
+        if CLIENTS or push or LABELS:
             await look_all()
+            keep_names()
             await tell_all()
             if push:
                 await push_look()
@@ -1724,11 +1757,13 @@ async def act(c, d):
     if m == "label":
         if d["host"] not in AGENTS:
             return {"ok": False, "err": "מחשב לא מוכר."}
-        k, v = f"{d['host']}/{str(a['key'])[:80]}", str(a["label"]).strip()[:40]
+        k, v = f"{d['host']}/{str(a['key'])[:80]}", " ".join(str(a["label"]).split())[:40]
         LABELS.pop(k, None)
+        NAMED.pop(k, None)
         if v:
             LABELS[k] = v
         save("labels.json", LABELS)
+        keep_names()
         await tell_all()
         return {"ok": True, "r": {}}
     if m in ("proj_new", "proj_name", "proj_del", "proj_put", "parent_set"):

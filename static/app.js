@@ -160,15 +160,18 @@ async function editProject(id) {
   const del = p.folder ? null : el("button", {type: "button", class: "sm", text: T("מחיקת הפרויקט"), onclick: async () => { $("dlg").close(); if (await box(T(`למחוק את ${p.name}?`), T("הסשנים והשיחות לא נמחקים. הסשנים חוזרים לתיקייה שלהם."), T("מחיקה"))) try { await act("proj_del", {id}) } catch {} }});
   if (await box(T("ניהול הפרויקט"), p.folder ? T("הפרויקט הזה הוא התיקייה ") + p.folder + ". " + T("אם משאירים ריק, חוזר השם המקורי.") : null, T("שמירה"), [{label: T("שם"), el: i}], [del])) try { await act("proj_name", {id, name: i.value}) } catch {}
 }
+const FIXED = "גם אם Claude ישנה את השם, השם הקבוע יחזור מיד, כאן ובאפליקציה של Claude. ריק: Claude קובע את השם.";
 async function manage(h, s) {
+  const nm = el("input", {type: "text", maxlength: 40, value: s.label || "", placeholder: nameOf(s)}), claude = (s.kind || "claude") === "claude";
   const under = k => h.sessions.filter(x => x.parent === k).flatMap(x => [x.key, ...under(x.key)]), no = new Set([s.key, ...under(s.key)]);
   const pick = projectPick(s.project?.startsWith("dir:") && s.project === "dir:" + s.cwd ? "" : s.project, T("לפי התיקייה: ") + (s.cwd || "~").split("/").pop());
   const up = el("select", {class: "lang"}, el("option", {value: "", text: T("אין")}), h.sessions.filter(x => !no.has(x.key)).map(x => el("option", {value: x.key, text: nameOf(x)}))); up.value = s.parent || "";
   const was = [pick.value, up.value];
-  const ok = await box(nameOf(s), T("הסידור משפיע רק על הרשימה. הסשנים עצמם לא משתנים."), T("שמירה"), [{label: T("פרויקט"), el: pick}, {label: T("מתחת לסשן"), el: up}],
+  const ok = await box(nameOf(s), claude ? T(FIXED) : null, T("שמירה"), [{label: T("שם קבוע"), el: nm}, {label: T("פרויקט"), el: pick}, {label: T("מתחת לסשן"), el: up}],
     (s.kind || "claude") === "claude" ? [el("button", {type: "button", class: "sm", text: T("שימוש"), onclick: () => { $("dlg").close(); usage(h, s) }})] : []);
   if (!ok) return;
   try {
+    if (nm.value.trim() !== (s.label || "")) await act("label", {key: s.key, label: nm.value}, h.id);
     if (up.value !== was[1]) await act("parent_set", {key: s.key, parent: up.value || null}, h.id);
     if (pick.value !== was[0]) { const id = await chosen(pick); if (id !== undefined) await act("proj_put", {key: s.key, id}, h.id) }
   } catch {}
@@ -341,6 +344,7 @@ function draw() {
   }
   for (const [id, p] of [["gear", "set"], ["goConn", "conn"], ["goAgents", "agents"]]) g && page === p ? $(id).setAttribute("aria-current", "page") : $(id).removeAttribute("aria-current");
   $("ttl").textContent = g ? T(PAGES[page]) : s ? nameOf(s) : cur.key ? T("הסשן לא פעיל כרגע") : "";
+  $("ttl").classList.toggle("can", !g && !!s); $("ttl").title = !g && s ? T("שם, פרויקט וסשן אב") : "";
   $("sub").textContent = g ? "" : s ? (hosts.length > 1 ? T(h.label) + " · " : "") + line(s) : ""; ring(); if (s && h?.up && !g && !other() && !document.hidden) quiet(limits(h, s));
   $("stop").hidden = g || !s || s.status !== "busy";
   const waits = hosts.reduce((n, h) => n + h.sessions.filter(s => kind(s) === "wait").length, 0);
@@ -352,6 +356,7 @@ function draw() {
   if (s && !$("empty").hidden) { $("empty").hidden = true; watch() }
   chips();
 }
+$("ttl").addEventListener("click", () => { const s = session(); if (s && !B.classList.contains("g")) manage(host(), s) });
 setInterval(draw, 30000);
 
 /* ---- conversation ---- */
@@ -811,9 +816,9 @@ async function settings() {
   drawSoftware(soft, no); drawAccount(mine, no);
   comp.append(el("h2", {text: T("מכשירים מורשים")}), el("p", {class: "n", text: T("רק מחשבים וטלפונים מחשבון Tailscale שלך, ורק אחרי כניסה.")}));
   const own = s ? el("div", {}, el("h2", {text: T("הסשן הזה: ") + nameOf(s)}),
-    row(T("שם"), T("השם מוצג רק באתר הזה"), el("button", {class: "sm", text: T("שינוי שם"), onclick: async () => {
-      const i = el("input", {type: "text", maxlength: 40, value: nameOf(s)}); if (await box(T("שינוי שם"), T("אם משאירים ריק, חוזר השם המקורי."), T("שמירה"), [{label: T("שם"), el: i}])) try { await act("label", {key: s.key, label: i.value}); setTimeout(settings, 100) } catch {} }})),
-    row(T("פרויקט וסשן אב"), projectName(s.project) + (s.parent ? " · " + T("מתחת ל-") + nameOf(h.sessions.find(x => x.key === s.parent) || {name: s.parent}) : ""), el("button", {class: "sm", text: T("שינוי"), onclick: () => manage(h, s)})),
+    row(T("שם קבוע"), s.label || T("נשאר גם אם Claude משנה את השם"), el("button", {class: "sm", text: T("שינוי"), onclick: async () => {
+      const i = el("input", {type: "text", maxlength: 40, value: s.label || "", placeholder: nameOf(s)}); if (await box(T("שם קבוע"), T(FIXED), T("שמירה"), [{label: T("שם קבוע"), el: i}])) try { await act("label", {key: s.key, label: i.value}); setTimeout(settings, 100) } catch {} }})),
+    row(T("שם, פרויקט וסשן אב"), projectName(s.project) + (s.parent ? " · " + T("מתחת ל-") + nameOf(h.sessions.find(x => x.key === s.parent) || {name: s.parent}) : ""), el("button", {class: "sm", text: T("שינוי"), onclick: () => manage(h, s)})),
     other() ? "" : row(T("שימוש"), T("טוקנים לפי מודל ולפי יום"), el("button", {class: "sm", text: T("הצגה"), onclick: () => usage(h, s)})),
     s.protected ? row(T("סגירה והפעלה מחדש"), T("הסשן הזה מוגן, ולא סוגרים אותו מכאן")) : [
       row(T("הפעלה מחדש"), T("השיחה ממשיכה מאותה נקודה"), el("button", {class: "sm", text: T("הפעלה מחדש"), onclick: async () => { if (await box(T(`להפעיל מחדש את ${nameOf(s)}?`), T("השיחה ממשיכה מאותה נקודה. משימות רקע של הסשן ייעצרו."), T("הפעלה מחדש"))) try { await act("restart", {key: s.key}); toast(T("הסשן מופעל מחדש. זה לוקח כמה שניות.")) } catch {} }})),
